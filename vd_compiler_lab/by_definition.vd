@@ -1,0 +1,4 @@
+# The definition picker handles termination. This dictionary uses no operator syntax.
+factorial[zero](n) = 1
+factorial[positive](n) = multiply(n, factorial(R("one less than □", n)))
+multiply(a, b) = R("□ times □", a, b)

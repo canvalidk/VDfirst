@@ -1,0 +1,627 @@
+{
+  "choices": {},
+  "dictionary": "# Puck at one instant. Accept the stated total force and the reported motion exactly.\n# The reader uses m > 0 and a_seen != 0. All accelerations refer to the same puck.\nnet_force(p) = input()\nmass(p) = input()\nseen_acceleration(p) = input()\n# Design 3 E8. E7 allows comparison to the trajectory if its frame is inertial.\ninertial_acceleration(p) := net_force(p) divided by mass(p)\nagrees_if_inertial(p) := seen_acceleration(p) equals inertial_acceleration(p)\n# Extra kinematics for a translating observer with parallel, nonrotating axes and a common clock.\n# a_seen = a_inertial - a_frame. Solve for the frame acceleration this would require.\nrequired_frame_acceleration(p) := inertial_acceleration(p) minus seen_acceleration(p)\n",
+  "entries": {
+    "agrees_if_inertial": {
+      "only": {
+        "body": "seen_acceleration(p) equals inertial_acceleration(p)",
+        "entry": "agrees_if_inertial(p) := seen_acceleration(p) equals inertial_acceleration(p)",
+        "line": 8,
+        "parameters": [
+          "p"
+        ],
+        "syntax": ":="
+      }
+    },
+    "inertial_acceleration": {
+      "only": {
+        "body": "net_force(p) divided by mass(p)",
+        "entry": "inertial_acceleration(p) := net_force(p) divided by mass(p)",
+        "line": 7,
+        "parameters": [
+          "p"
+        ],
+        "syntax": ":="
+      }
+    },
+    "mass": {
+      "only": {
+        "body": "input()",
+        "entry": "mass(p) = input()",
+        "line": 4,
+        "parameters": [
+          "p"
+        ],
+        "syntax": "="
+      }
+    },
+    "net_force": {
+      "only": {
+        "body": "input()",
+        "entry": "net_force(p) = input()",
+        "line": 3,
+        "parameters": [
+          "p"
+        ],
+        "syntax": "="
+      }
+    },
+    "required_frame_acceleration": {
+      "only": {
+        "body": "inertial_acceleration(p) minus seen_acceleration(p)",
+        "entry": "required_frame_acceleration(p) := inertial_acceleration(p) minus seen_acceleration(p)",
+        "line": 11,
+        "parameters": [
+          "p"
+        ],
+        "syntax": ":="
+      }
+    },
+    "seen_acceleration": {
+      "only": {
+        "body": "input()",
+        "entry": "seen_acceleration(p) = input()",
+        "line": 5,
+        "parameters": [
+          "p"
+        ],
+        "syntax": "="
+      }
+    }
+  },
+  "present": true,
+  "questions": [
+    {
+      "question": "Puck.agrees_if_inertial",
+      "step": "root/q0",
+      "answer": "false"
+    },
+    {
+      "question": "Puck.required_frame_acceleration",
+      "step": "root/q1",
+      "answer": "-a_seen"
+    }
+  ],
+  "reader": "reader.libsonnet",
+  "version": 1,
+  "steps": {
+    "root/q0": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.agrees_if_inertial",
+      "kind": "call",
+      "word": "agrees_if_inertial",
+      "start": 1,
+      "target": "Puck.agrees_if_inertial",
+      "linked": 4,
+      "end": 69,
+      "value": "false",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "step": "root/q0/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "root/q0/0": {
+      "expression": "Puck",
+      "kind": "object",
+      "start": 2,
+      "end": 3,
+      "value": "Puck"
+    },
+    "Puck.agrees_if_inertial": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.agrees_if_inertial",
+      "kind": "attribute",
+      "word": "agrees_if_inertial",
+      "start": 5,
+      "choice": {
+        "event": 6,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 8,
+        "arguments_demanded_before_pick": []
+      },
+      "end": 67,
+      "value": "false",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "parameter": "p",
+          "value": "Puck"
+        }
+      ],
+      "body": "Puck.agrees_if_inertial/agrees_if_inertial[only]",
+      "definition": "Puck.seen_acceleration equals Puck.inertial_acceleration"
+    },
+    "Puck.agrees_if_inertial/agrees_if_inertial[only]": {
+      "expression": "seen_acceleration(p) equals inertial_acceleration(p)",
+      "kind": "residue",
+      "operands": [
+        "seen_acceleration(p)",
+        "inertial_acceleration(p)"
+      ],
+      "template": "□ equals □",
+      "start": 7,
+      "presented": "a_seen equals 0",
+      "reply": "false",
+      "replied": 64,
+      "end": 66,
+      "value": "false",
+      "holes": [
+        {
+          "position": 0,
+          "expression": "seen_acceleration(p)",
+          "step": "Puck.agrees_if_inertial/agrees_if_inertial[only]/0",
+          "value": "a_seen"
+        },
+        {
+          "position": 1,
+          "expression": "inertial_acceleration(p)",
+          "step": "Puck.agrees_if_inertial/agrees_if_inertial[only]/1",
+          "value": "0"
+        }
+      ],
+      "before": "a_seen equals 0"
+    },
+    "Puck.agrees_if_inertial/agrees_if_inertial[only]/0": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "seen_acceleration(p)",
+      "kind": "call",
+      "word": "seen_acceleration",
+      "start": 10,
+      "target": "Puck.seen_acceleration",
+      "linked": 14,
+      "end": 21,
+      "value": "a_seen",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "Puck.agrees_if_inertial/agrees_if_inertial[only]/0/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "Puck.agrees_if_inertial/agrees_if_inertial[only]/0/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "Puck.agrees_if_inertial",
+      "start": 12,
+      "end": 13,
+      "value": "Puck",
+      "actual": "Puck"
+    },
+    "Puck.seen_acceleration": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.seen_acceleration",
+      "kind": "attribute",
+      "word": "seen_acceleration",
+      "start": 15,
+      "choice": {
+        "event": 16,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 5,
+        "arguments_demanded_before_pick": []
+      },
+      "fact": "seen_acceleration(\"Puck\")",
+      "read": 17,
+      "end": 19,
+      "value": "a_seen",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "parameter": "p",
+          "value": "Puck"
+        }
+      ]
+    },
+    "Puck.agrees_if_inertial/agrees_if_inertial[only]/1": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "inertial_acceleration(p)",
+      "kind": "call",
+      "word": "inertial_acceleration",
+      "start": 23,
+      "target": "Puck.inertial_acceleration",
+      "linked": 27,
+      "end": 63,
+      "value": "0",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "Puck.agrees_if_inertial/agrees_if_inertial[only]/1/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "Puck.agrees_if_inertial/agrees_if_inertial[only]/1/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "Puck.agrees_if_inertial",
+      "start": 25,
+      "end": 26,
+      "value": "Puck",
+      "actual": "Puck"
+    },
+    "Puck.inertial_acceleration": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.inertial_acceleration",
+      "kind": "attribute",
+      "word": "inertial_acceleration",
+      "start": 28,
+      "choice": {
+        "event": 29,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 7,
+        "arguments_demanded_before_pick": []
+      },
+      "end": 61,
+      "value": "0",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "parameter": "p",
+          "value": "Puck"
+        }
+      ],
+      "body": "Puck.inertial_acceleration/inertial_acceleration[only]",
+      "definition": "Puck.net_force divided by Puck.mass"
+    },
+    "Puck.inertial_acceleration/inertial_acceleration[only]": {
+      "expression": "net_force(p) divided by mass(p)",
+      "kind": "residue",
+      "operands": [
+        "net_force(p)",
+        "mass(p)"
+      ],
+      "template": "□ divided by □",
+      "start": 30,
+      "presented": "0 divided by m",
+      "reply": "0",
+      "replied": 58,
+      "end": 60,
+      "value": "0",
+      "holes": [
+        {
+          "position": 0,
+          "expression": "net_force(p)",
+          "step": "Puck.inertial_acceleration/inertial_acceleration[only]/0",
+          "value": 0
+        },
+        {
+          "position": 1,
+          "expression": "mass(p)",
+          "step": "Puck.inertial_acceleration/inertial_acceleration[only]/1",
+          "value": "m"
+        }
+      ],
+      "before": "0 divided by m"
+    },
+    "Puck.inertial_acceleration/inertial_acceleration[only]/0": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "net_force(p)",
+      "kind": "call",
+      "word": "net_force",
+      "start": 33,
+      "target": "Puck.net_force",
+      "linked": 37,
+      "end": 44,
+      "value": 0,
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "Puck.inertial_acceleration/inertial_acceleration[only]/0/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "Puck.inertial_acceleration/inertial_acceleration[only]/0/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "Puck.inertial_acceleration",
+      "start": 35,
+      "end": 36,
+      "value": "Puck",
+      "actual": "Puck"
+    },
+    "Puck.net_force": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.net_force",
+      "kind": "attribute",
+      "word": "net_force",
+      "start": 38,
+      "choice": {
+        "event": 39,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 3,
+        "arguments_demanded_before_pick": []
+      },
+      "fact": "net_force(\"Puck\")",
+      "read": 40,
+      "end": 42,
+      "value": 0,
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "parameter": "p",
+          "value": "Puck"
+        }
+      ]
+    },
+    "Puck.inertial_acceleration/inertial_acceleration[only]/1": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "mass(p)",
+      "kind": "call",
+      "word": "mass",
+      "start": 46,
+      "target": "Puck.mass",
+      "linked": 50,
+      "end": 57,
+      "value": "m",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "Puck.inertial_acceleration/inertial_acceleration[only]/1/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "Puck.inertial_acceleration/inertial_acceleration[only]/1/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "Puck.inertial_acceleration",
+      "start": 48,
+      "end": 49,
+      "value": "Puck",
+      "actual": "Puck"
+    },
+    "Puck.mass": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.mass",
+      "kind": "attribute",
+      "word": "mass",
+      "start": 51,
+      "choice": {
+        "event": 52,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 4,
+        "arguments_demanded_before_pick": []
+      },
+      "fact": "mass(\"Puck\")",
+      "read": 53,
+      "end": 55,
+      "value": "m",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "parameter": "p",
+          "value": "Puck"
+        }
+      ]
+    },
+    "root/q1": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.required_frame_acceleration",
+      "kind": "call",
+      "word": "required_frame_acceleration",
+      "start": 70,
+      "target": "Puck.required_frame_acceleration",
+      "linked": 73,
+      "end": 97,
+      "value": "-a_seen",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "step": "root/q1/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "root/q1/0": {
+      "expression": "Puck",
+      "kind": "object",
+      "start": 71,
+      "end": 72,
+      "value": "Puck"
+    },
+    "Puck.required_frame_acceleration": {
+      "arguments": [
+        "Puck"
+      ],
+      "expression": "Puck.required_frame_acceleration",
+      "kind": "attribute",
+      "word": "required_frame_acceleration",
+      "start": 74,
+      "choice": {
+        "event": 75,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 11,
+        "arguments_demanded_before_pick": []
+      },
+      "end": 95,
+      "value": "-a_seen",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "Puck",
+          "parameter": "p",
+          "value": "Puck"
+        }
+      ],
+      "body": "Puck.required_frame_acceleration/required_frame_acceleration[only]",
+      "definition": "Puck.inertial_acceleration minus Puck.seen_acceleration"
+    },
+    "Puck.required_frame_acceleration/required_frame_acceleration[only]": {
+      "expression": "inertial_acceleration(p) minus seen_acceleration(p)",
+      "kind": "residue",
+      "operands": [
+        "inertial_acceleration(p)",
+        "seen_acceleration(p)"
+      ],
+      "template": "□ minus □",
+      "start": 76,
+      "presented": "0 minus a_seen",
+      "reply": "-a_seen",
+      "replied": 92,
+      "end": 94,
+      "value": "-a_seen",
+      "holes": [
+        {
+          "position": 0,
+          "expression": "inertial_acceleration(p)",
+          "step": "Puck.required_frame_acceleration/required_frame_acceleration[only]/0",
+          "value": "0"
+        },
+        {
+          "position": 1,
+          "expression": "seen_acceleration(p)",
+          "step": "Puck.required_frame_acceleration/required_frame_acceleration[only]/1",
+          "value": "a_seen"
+        }
+      ],
+      "before": "0 minus a_seen"
+    },
+    "Puck.required_frame_acceleration/required_frame_acceleration[only]/0": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "inertial_acceleration(p)",
+      "kind": "call",
+      "word": "inertial_acceleration",
+      "start": 79,
+      "target": "Puck.inertial_acceleration",
+      "linked": 83,
+      "end": 84,
+      "value": "0",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "Puck.required_frame_acceleration/required_frame_acceleration[only]/0/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "Puck.required_frame_acceleration/required_frame_acceleration[only]/0/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "Puck.required_frame_acceleration",
+      "start": 81,
+      "end": 82,
+      "value": "Puck",
+      "actual": "Puck"
+    },
+    "Puck.required_frame_acceleration/required_frame_acceleration[only]/1": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "seen_acceleration(p)",
+      "kind": "call",
+      "word": "seen_acceleration",
+      "start": 86,
+      "target": "Puck.seen_acceleration",
+      "linked": 90,
+      "end": 91,
+      "value": "a_seen",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "Puck.required_frame_acceleration/required_frame_acceleration[only]/1/0",
+          "value": "Puck",
+          "parameter": "p"
+        }
+      ]
+    },
+    "Puck.required_frame_acceleration/required_frame_acceleration[only]/1/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "Puck.required_frame_acceleration",
+      "start": 88,
+      "end": 89,
+      "value": "Puck",
+      "actual": "Puck"
+    }
+  },
+  "facts": {
+    "seen_acceleration(\"Puck\")": {
+      "source": "given",
+      "value": "a_seen",
+      "event": 18
+    },
+    "net_force(\"Puck\")": {
+      "source": "given",
+      "value": 0,
+      "event": 41
+    },
+    "mass(\"Puck\")": {
+      "source": "given",
+      "value": "m",
+      "event": 54
+    }
+  },
+  "verification": "unchecked"
+}

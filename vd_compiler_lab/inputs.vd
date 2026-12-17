@@ -1,0 +1,3 @@
+two = input()
+three = input()
+product = two times three

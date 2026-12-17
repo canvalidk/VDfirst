@@ -1,0 +1,277 @@
+{
+  "choices": {},
+  "dictionary": "# An expression body produces the wording '□ times □' for the reader.\nmass(p) = input()\nacceleration(p) = input()\nnet_force(p) = p.mass * p.acceleration\n",
+  "entries": {
+    "acceleration": {
+      "only": {
+        "body": "input()",
+        "entry": "acceleration(p) = input()",
+        "line": 3,
+        "parameters": [
+          "p"
+        ],
+        "syntax": "="
+      }
+    },
+    "mass": {
+      "only": {
+        "body": "input()",
+        "entry": "mass(p) = input()",
+        "line": 2,
+        "parameters": [
+          "p"
+        ],
+        "syntax": "="
+      }
+    },
+    "net_force": {
+      "only": {
+        "body": "p.mass * p.acceleration",
+        "entry": "net_force(p) = p.mass * p.acceleration",
+        "line": 4,
+        "parameters": [
+          "p"
+        ],
+        "syntax": "="
+      }
+    }
+  },
+  "present": true,
+  "questions": [
+    {
+      "question": "B.net_force",
+      "step": "root/q0",
+      "answer": "15"
+    }
+  ],
+  "reader": "reader.libsonnet",
+  "version": 1,
+  "steps": {
+    "root/q0": {
+      "arguments": [
+        "B"
+      ],
+      "expression": "B.net_force",
+      "kind": "call",
+      "word": "net_force",
+      "start": 1,
+      "target": "B.net_force",
+      "linked": 4,
+      "end": 38,
+      "value": "15",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "B",
+          "step": "root/q0/0",
+          "value": "B",
+          "parameter": "p"
+        }
+      ]
+    },
+    "root/q0/0": {
+      "expression": "B",
+      "kind": "object",
+      "start": 2,
+      "end": 3,
+      "value": "B"
+    },
+    "B.net_force": {
+      "arguments": [
+        "B"
+      ],
+      "expression": "B.net_force",
+      "kind": "attribute",
+      "word": "net_force",
+      "start": 5,
+      "choice": {
+        "event": 6,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 4,
+        "arguments_demanded_before_pick": []
+      },
+      "end": 36,
+      "value": "15",
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "B",
+          "parameter": "p",
+          "value": "B"
+        }
+      ],
+      "body": "B.net_force/net_force[only]",
+      "definition": "B.mass * B.acceleration"
+    },
+    "B.net_force/net_force[only]": {
+      "expression": "p.mass * p.acceleration",
+      "kind": "residue",
+      "operands": [
+        "p.mass",
+        "p.acceleration"
+      ],
+      "template": "□ times □",
+      "start": 7,
+      "presented": "5 times 3",
+      "reply": "15",
+      "replied": 33,
+      "end": 35,
+      "value": "15",
+      "holes": [
+        {
+          "position": 0,
+          "expression": "p.mass",
+          "step": "B.net_force/net_force[only]/0",
+          "value": 5
+        },
+        {
+          "position": 1,
+          "expression": "p.acceleration",
+          "step": "B.net_force/net_force[only]/1",
+          "value": 3
+        }
+      ],
+      "before": "5 times 3"
+    },
+    "B.net_force/net_force[only]/0": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "p.mass",
+      "kind": "call",
+      "word": "mass",
+      "start": 10,
+      "target": "B.mass",
+      "linked": 13,
+      "end": 20,
+      "value": 5,
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "B.net_force/net_force[only]/0/0",
+          "value": "B",
+          "parameter": "p"
+        }
+      ]
+    },
+    "B.net_force/net_force[only]/0/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "B.net_force",
+      "start": 11,
+      "end": 12,
+      "value": "B",
+      "actual": "B"
+    },
+    "B.mass": {
+      "arguments": [
+        "B"
+      ],
+      "expression": "B.mass",
+      "kind": "attribute",
+      "word": "mass",
+      "start": 14,
+      "choice": {
+        "event": 15,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 2,
+        "arguments_demanded_before_pick": []
+      },
+      "fact": "mass(\"B\")",
+      "read": 16,
+      "end": 18,
+      "value": 5,
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "B",
+          "parameter": "p",
+          "value": "B"
+        }
+      ]
+    },
+    "B.net_force/net_force[only]/1": {
+      "arguments": [
+        "p"
+      ],
+      "expression": "p.acceleration",
+      "kind": "call",
+      "word": "acceleration",
+      "start": 22,
+      "target": "B.acceleration",
+      "linked": 25,
+      "end": 32,
+      "value": 3,
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "p",
+          "step": "B.net_force/net_force[only]/1/0",
+          "value": "B",
+          "parameter": "p"
+        }
+      ]
+    },
+    "B.net_force/net_force[only]/1/0": {
+      "expression": "p",
+      "kind": "parameter",
+      "position": 0,
+      "scope": "B.net_force",
+      "start": 23,
+      "end": 24,
+      "value": "B",
+      "actual": "B"
+    },
+    "B.acceleration": {
+      "arguments": [
+        "B"
+      ],
+      "expression": "B.acceleration",
+      "kind": "attribute",
+      "word": "acceleration",
+      "start": 26,
+      "choice": {
+        "event": 27,
+        "selected": "only",
+        "candidates": [
+          "only"
+        ],
+        "line": 3,
+        "arguments_demanded_before_pick": []
+      },
+      "fact": "acceleration(\"B\")",
+      "read": 28,
+      "end": 30,
+      "value": 3,
+      "bindings": [
+        {
+          "position": 0,
+          "expression": "B",
+          "parameter": "p",
+          "value": "B"
+        }
+      ]
+    }
+  },
+  "facts": {
+    "mass(\"B\")": {
+      "source": "given",
+      "value": 5,
+      "event": 17
+    },
+    "acceleration(\"B\")": {
+      "source": "given",
+      "value": 3,
+      "event": 29
+    }
+  },
+  "verification": "unchecked"
+}

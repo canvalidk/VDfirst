@@ -1,0 +1,8 @@
+# Every := body is wording for the reader.
+two := 2
+three := 3
+product := two times three
+double(x) := x times two
+
+# The expression syntax still works alongside it.
+dozen() = double(product())

@@ -1,0 +1,4 @@
+# An expression body produces the wording '□ times □' for the reader.
+mass(p) = input()
+acceleration(p) = input()
+net_force(p) = p.mass * p.acceleration

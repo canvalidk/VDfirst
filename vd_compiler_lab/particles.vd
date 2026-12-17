@@ -1,0 +1,4 @@
+# One axis, one instant and one frame. Use kg, m/s² and N.
+mass(p) = input()
+acceleration(p) = input()
+net_force(p) := acceleration(p) times mass(p)
