@@ -1,0 +1,33 @@
+# Benchmark B5 — Resting Book (0/0) & Measured (F, a) E10 Mass Estimator
+#
+# Exercises:
+# - Layer 0 Mode Checker flagging inertial-mass [corner] (E10) as relational
+# - Exact 0/0 on resting book -> ConstrainedSet(m > 0)
+# - Unforced lazy inertial-mass thunk inside forced MaterialObject(book) when only acceleration is demanded
+# - Measured (F_obs, sigma_F, a_obs, sigma_a) invoking oracle("mass_estimator_layer1")
+#   returning ConstrainedSet(cost_curve=K_Y(m)) -> stored ONLY in DerivedStore, blocked from WitnessRegistry!
+
+record PointParticle(p): position, velocity, inertial-acceleration
+record MaterialObject(p) extends PointParticle: inertial-mass, net-force, force-sigma, accel-sigma
+
+admit-material-object(id) [admit] = new MaterialObject(id)
+
+resting-book = admit-material-object('book')
+pushed-book  = admit-material-object('pushed-book')
+
+# Six-entry Newton II house with relational E10 corner
+inertial-acceleration(MaterialObject(p)) [corner] := net-force(p) divided by inertial-mass(p)
+inertial-acceleration(MaterialObject(p)) [wall]   := supplied inertial acceleration of p
+
+net-force(MaterialObject(p)) [corner] := inertial-mass(p) times inertial-acceleration(p)
+net-force(MaterialObject(p)) [wall]   := supplied net force on p
+
+inertial-mass(MaterialObject(p)) [corner] = R("mass-from-newton-ii □ □", net-force(p), inertial-acceleration(p))
+inertial-mass(MaterialObject(p)) [wall]   := supplied inertial mass of p
+
+# Uncertainty walls for noisy Layer-1 E10 estimation
+force-sigma(MaterialObject(p)) [wall] := supplied force uncertainty of p
+accel-sigma(MaterialObject(p)) [wall] := supplied acceleration uncertainty of p
+
+# Layer-1 noisy mass estimator (E10 measured branch -> DerivedStore ONLY!)
+estimate-mass(MaterialObject(p)) = R("mass-estimator-layer1 □ □ □ □", net-force(p), force-sigma(p), inertial-acceleration(p), accel-sigma(p))

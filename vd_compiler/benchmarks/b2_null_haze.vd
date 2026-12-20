@@ -1,0 +1,34 @@
+# Benchmark B2 — Null Material Particle with Haze (from 11 Dec 2026)
+#
+# Exercises:
+# - Empty interaction list [] on MaterialObject != FreeParticle (Newton I)
+# - ConstrainedSet forward acceleration bound via admitted interval_haze oracle
+# - Backward admissibility check (0.006 m/s^2 admissible for null account,
+#   contradicts FreeParticle under Newton I; 0.015 m/s^2 -> Contradiction(haze_exceeded))
+
+record PointParticle(p): position, velocity, inertial-acceleration
+record MaterialObject(p) extends PointParticle: inertial-mass, net-force, interaction-set, haze-allowance
+record FreeParticle(p) extends PointParticle: uniform-motion
+
+admit-material-object(id) [admit] = new MaterialObject(id)
+admit-free-particle(id)   [admit] = new FreeParticle(id)
+
+body-B = admit-material-object('B')
+free-B = admit-free-particle('B_free')
+
+contribution(p, [])    [clause] := the zero vector
+contribution(p, [m|r]) [clause] := impressed-force(m, p) plus contribution(p, r)
+impressed-force(m, p)  [wall]   := supplied force of interaction m on p
+
+interaction-set(MaterialObject(p)) [wall] := supplied list of active interactions on p
+inertial-mass(MaterialObject(p))   [wall] := supplied inertial mass of p
+haze-allowance(MaterialObject(p))  [wall] := supplied haze allowance on p
+
+# Forward ConstrainedSet prediction via admitted oracle("interval_haze")
+acceleration-bound(MaterialObject(p)) = R("haze-forward-bound □ □ □ □", "a(B)", inertial-mass(p), contribution(p, interaction-set(p)), haze-allowance(p))
+
+# Backward observation check against null material account (m, C_0, a_obs, h_max)
+check-acceleration(MaterialObject(p), a-obs) = R("haze-backward-check □ □ □ □", inertial-mass(p), contribution(p, interaction-set(p)), a-obs, haze-allowance(p))
+
+# Backward observation check against FreeParticle under Newton I (requires a = 0)
+check-free-acceleration(FreeParticle(p), a-obs) = R("check-free-acceleration □", a-obs)
