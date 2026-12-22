@@ -1,0 +1,39 @@
+# Benchmark B3 — Ideal Atwood Machine
+#
+# Exercises:
+# - Live symbolic unknown {T} and {a} shared across two MaterialObject bodies
+# - Explicit model("ideal-string") commitments (equal tension + kinematic coupling)
+# - Admitted oracle("linear_solve") resolving exact a = 49/20 (2.45 m/s^2) and T = 147/4 (36.75 N)
+# - Both MaterialObject(A) and MaterialObject(B) irreducibly forced to WHNF in provenance cone
+
+record PointParticle(p): position, velocity, inertial-acceleration
+record MaterialObject(p) extends PointParticle: inertial-mass, gravitational-mass, net-force
+
+admit-material-object(id) [admit] = new MaterialObject(id)
+
+body-A = admit-material-object('A')
+body-B = admit-material-object('B')
+
+inertial-mass(MaterialObject(p))      [wall] := supplied inertial mass of p
+gravitational-mass(MaterialObject(p)) [wall] := supplied gravitational mass of p
+field-strength(e)                     [wall] := supplied gravitational field strength of e
+
+# Symbolic unknowns (walls returning None -> live SymRef)
+string-tension(s)      [wall] := supplied tension in s
+common-acceleration(k) [wall] := supplied common acceleration of k
+
+# Explicit model idealization couplings (tagged EffectTag(kind="model"))
+tension-coupling-factor(s)   [wall] := ideal-string equal-tension factor for s
+kinematic-coupling-factor(s) [wall] := ideal-string kinematic-coupling factor for s
+
+# Net force on each hanging body (upward positive)
+net-force(MaterialObject(p)) = tension-coupling-factor('string-1') * string-tension('string-1') - gravitational-mass(p) * field-strength('Earth')
+
+# Coupled Newton II equations:
+#   A moves upward (+a):   m_A * a == T - m_A * g
+#   B moves downward (-a): m_B * (-k * a) == T - m_B * g
+eq-A = (inertial-mass(body-A) * common-acceleration('atwood')) == net-force(body-A)
+eq-B = (inertial-mass(body-B) * (-(kinematic-coupling-factor('string-1') * common-acceleration('atwood')))) == net-force(body-B)
+
+solved-acceleration = R("linear-solve-2 □ □ for □", eq-A, eq-B, common-acceleration('atwood'))
+solved-tension      = R("linear-solve-2 □ □ for □", eq-A, eq-B, string-tension('string-1'))

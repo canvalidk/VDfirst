@@ -1,0 +1,44 @@
+# Benchmark B1 — Two Hanging Springs + Gravity (extends member_list_demo.py)
+#
+# Exercises:
+# - First-class Haskell-style lazy Records (PointParticle, MaterialObject)
+# - Schema-5 structured pattern clauses ([], [m|r], A:x, R:x, spring:s, gravity:q)
+# - Results-as-arguments: contribution(p, interaction-set(p))
+# - Explicit ambient pointer field-strength('Earth') instead of hidden "local"
+# - Shared peripheral witness sheet:s2 read by both A (action) and B (reaction)
+# - Clean EffectTag sorting: pure, convention, witness, model
+
+record PointParticle(p): position, velocity, inertial-acceleration
+record MaterialObject(p) extends PointParticle: inertial-mass, gravitational-mass, net-force, interaction-set, haze
+
+admit-material-object(id) [admit] = new MaterialObject(id)
+
+body-A = admit-material-object('A')
+body-B = admit-material-object('B')
+
+# Six-entry style Newton II house (both corners and walls coexist on the same headwords!)
+inertial-acceleration(MaterialObject(p)) [corner] := net-force(p) divided by inertial-mass(p)
+inertial-acceleration(MaterialObject(p)) [wall]   := supplied inertial acceleration of p
+
+net-force(MaterialObject(p)) [force-sum] := haze(p) plus contribution(p, interaction-set(p))
+net-force(MaterialObject(p)) [corner]    := inertial-mass(p) times inertial-acceleration(p)
+net-force(MaterialObject(p)) [wall]      := supplied net force vector acting on p
+
+# Schema-5 pattern clauses for impressed-force summation
+contribution(p, [])      [clause] := the zero vector
+contribution(p, [m|r])   [clause] := impressed-force(m, p) plus contribution(p, r)
+
+impressed-force(A:x, p)  [clause] := action-force(x)
+impressed-force(R:x, p)  [clause] := the negative of action-force(x)
+
+action-force(spring:s)   [clause] = -(stiffness(s) * displacement(s))
+action-force(gravity:q)  [clause] = -(gravitational-mass(q) * field-strength('Earth'))
+
+# Walls (schema-6 faithful: every external reading answers a wording)
+interaction-set(MaterialObject(p)) [wall] := supplied list of active interactions on p
+inertial-mass(MaterialObject(p))   [wall] := supplied inertial mass of p
+gravitational-mass(p)              [wall] := supplied gravitational mass of p
+stiffness(s)                       [wall] := supplied stiffness of s
+displacement(s)                    [wall] := supplied displacement of s from relaxed length
+field-strength(e)                  [wall] := supplied gravitational field strength of e
+haze(MaterialObject(p))            [wall] := supplied haze vector on p

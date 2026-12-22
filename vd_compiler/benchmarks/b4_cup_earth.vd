@@ -1,0 +1,25 @@
+# Benchmark B4 — Cup & Earth (Definitional Entailment, Lazy Option-B Allocation, Scoped Branches)
+#
+# Exercises:
+# - First-class Haskell lazy Records with `entails` declarations (Gravity entails activation & counterpart)
+# - Unresolved counterpart q -> scoped ConditionalBranch (q in S vs q not in S) without global leakage
+# - Lazy Option-B allocation of sheet:Earth when reachability demands Earth, then frozen Option-A replay
+
+record PointParticle(p): position, velocity, inertial-acceleration
+record MaterialObject(p) extends PointParticle: inertial-mass, net-force, interaction-set
+record Gravity(g): carrier, counterpart, activation-condition, counterpart-exists, system-closure entails activation-condition, counterpart-exists
+
+admit-material-object(id) [admit] = new MaterialObject(id)
+admit-gravity(id, c)      [admit] = new Gravity(id, carrier=c)
+
+cup   = admit-material-object('cup')
+g-cup = admit-gravity('g_cup', cup)
+
+carrier(Gravity(g))     [wall] := supplied carrier of g
+counterpart(Gravity(g)) [wall] := supplied gravitational counterpart of g
+in-system(q)            [wall] := whether q is in system S
+
+activation-condition(Gravity(g)) [entail] := gravitational activation holds between carrier(g) and counterpart(g)
+counterpart-exists(Gravity(g))   [entail] := reciprocal counterpart exists for g with counterpart(g)
+
+system-closure(Gravity(g)) = if in-system(counterpart(g)) then R("entail □", "internal counterpart in counterpart's account") else R("entail □", "crossing interaction; S is not mechanically closed")

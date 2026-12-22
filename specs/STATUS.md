@@ -41,6 +41,7 @@ This file tracks which specs are active, historical, or only exploratory.
 | `2026-11-11-record-every-step.md` | Implemented | Evidence for every trace-changing step (question, entry application, recall, unexpanded headword, reopening); the projection lists every step unpruned (schema 3). |
 | `2026-11-15-braces-and-replacement-at-expansion.md` | Implemented prototype | Bare headword still to expand, braces round one dealt with; braces removable by a recorded edit; a value replaces a definition's text at expansion; `inject` takes a fuller call only; responses may keep a headword left unexpanded (schema 6). |
 | `2026-12-22-who-answered-each-step.md` | Implemented prototype | `by` on every recorded step: a person, an AI or a named tool, or not recorded (schema 7); shown beside each member of the hypothesis set. |
+| `2026-12-22-objects-by-need.md` | Implemented prototype | Prototype 2's evaluator, made proper WHNF, runs the trace: a theory is a dictionary and the kinds of object apart; the record says which objects were opened and what was recovered (schema 8); shown in the hypothesis set apart from the members. |
 
 ## Next Likely Spec Segments
 
