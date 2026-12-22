@@ -1,0 +1,25 @@
+# Benchmark B6 — Free Photon (Interface Boundary: EntailedConsequence vs DomainInapplicable N/A)
+#
+# Exercises:
+# - FreeParticle extends PointParticle (NOT MaterialObject)
+# - uniform-motion(photon) -> EntailedConsequence carrying full chain of via_entries & WHNF admissions
+# - inertial-acceleration-material-object(photon) & photon.inertial-mass -> DomainInapplicable (N/A)
+
+record PointParticle(p): position, velocity, inertial-acceleration
+record MaterialObject(p) extends PointParticle: inertial-mass, net-force, inertial-acceleration-material-object
+record FreeParticle(p) extends PointParticle: uniform-motion entails uniform-motion
+
+admit-free-particle(id)   [admit] = new FreeParticle(id)
+admit-material-object(id) [admit] = new MaterialObject(id)
+
+photon = admit-free-particle('photon')
+
+# Newton I entailment chain
+inertial-frame-axiom(PointParticle(p)) [entail] := inertial-frame reference holds for p
+free-particle-law(FreeParticle(p))     [entail] := zero impressed force on p under inertial-frame-axiom(p)
+uniform-motion(FreeParticle(p))        [entail] := uniform motion of p in inertial-frame via free-particle-law(p)
+
+# MaterialObject-only domain entries
+inertial-mass(MaterialObject(p)) [wall] := supplied inertial mass of p
+net-force(MaterialObject(p))     [wall] := supplied net force on p
+inertial-acceleration-material-object(MaterialObject(p)) [corner] := net-force(p) divided by inertial-mass(p)
