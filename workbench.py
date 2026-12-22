@@ -1,7 +1,8 @@
-"""Bounded, replayable VDfirst records for a human-operated workbench.
+"""Bounded, replayable VDfirst records for a workbench.
 
 This protocol does not evaluate responses or certify their meanings. Its
-digests and replay checks establish record consistency, not authorship.
+digests and replay checks establish record consistency, not authorship. A
+command may say who answered it (``by``); that is a report, not a signature.
 """
 
 from __future__ import annotations
@@ -13,9 +14,11 @@ from pathlib import Path
 import re
 from uuid import UUID, uuid4
 
+from application import HeadwordApplicationError
 from demand import (
     Demand, ExpandResolution, InjectProvenance,
-    InjectResolution, LiteralResolution, RecallResolution, Trace,
+    InjectResolution, LiteralResolution, RecallResolution, Responder, Trace,
+    split_response,
 )
 from engine import VDInstance
 from prediction_set import build_prediction_set
@@ -94,6 +97,17 @@ def _integer(value, label):
     if type(value) is not int or value < 0:
         raise RecordError(f'{label} must be a nonnegative integer')
     return value
+
+
+def _responder(value):
+    """Read who answered. An absent ``by`` means it was not recorded."""
+    _keys(value, ('kind',), ('name',), 'by')
+    kind = _text(value['kind'], 'responder kind', maximum=16)
+    name = _text(value['name'], 'responder name', maximum=128) if 'name' in value else ''
+    try:
+        return Responder(kind, name)
+    except ValueError as exc:
+        raise RecordError(str(exc)) from exc
 
 
 def _dictionary(value):
@@ -183,6 +197,11 @@ def _snapshot(trace, sim, command_index, title):
                 'child_frame_id': _frame_id((*address, position))
                 if isinstance(resolution, (ExpandResolution, InjectResolution)) else None,
                 'source_index': getattr(resolution, 'source_index', None),
+                # Whether the text shows braces round this position: a headword
+                # that has been dealt with, unless a person took them out.
+                'braced': (resolution is not None
+                           and not isinstance(resolution, InjectResolution)
+                           and position not in node.unbraced),
                 'candidates': candidates,
             }
             budget({key: value for key, value in hole.items() if key != 'candidates'})
@@ -205,27 +224,32 @@ def _snapshot(trace, sim, command_index, title):
 
 def _command(value):
     _keys(value, ('operation', 'frame_id'),
-          ('position', 'entry_index', 'response', 'latents', 'note'), 'command')
+          ('position', 'entry_index', 'response', 'latents', 'shown', 'note', 'by'), 'command')
     operation = value['operation']
     if type(operation) is not str or operation not in {
-            'expand', 'recall', 'inject', 'flatten', 'reduce', 'reopen', 'clean', 'issue'}:
+            'expand', 'recall', 'inject', 'flatten', 'reduce', 'reopen', 'clean', 'braces',
+            'issue'}:
         raise RecordError('unsupported command operation')
     _text(value['frame_id'], 'frame ID', maximum=128)
     if not re.fullmatch(r'F(?:/(?:0|[1-9][0-9]*))*', value['frame_id']):
         raise RecordError('invalid frame ID')
     if 'note' in value:
         _text(value['note'], 'command note', empty=True, maximum=1024)
+    if 'by' in value:
+        _responder(value['by'])
     extras = {'expand': {'position', 'entry_index'}, 'recall': {'position', 'entry_index'},
               'inject': {'position', 'response'}, 'flatten': {'position'},
               'reduce': {'response'}, 'reopen': set(), 'clean': {'latents'},
-              'issue': set()}[operation]
-    if set(value) - {'operation', 'frame_id', 'note'} != extras:
+              'braces': {'position', 'shown'}, 'issue': set()}[operation]
+    if set(value) - {'operation', 'frame_id', 'note', 'by'} != extras:
         raise RecordError(f'{operation} requires exactly {", ".join(sorted(extras)) or "no extra fields"}')
     for field in ('position', 'entry_index'):
         if field in extras:
             _integer(value[field], field)
     if 'response' in extras:
         _text(value['response'], 'response')
+    if 'shown' in extras and type(value['shown']) is not bool:
+        raise RecordError('shown must be true or false')
     if 'latents' in extras:
         if type(value['latents']) is not list or len(value['latents']) > MAX_HOLES + 1:
             raise RecordError('latents must be a bounded string array')
@@ -235,6 +259,13 @@ def _command(value):
 
 
 def _execute(trace, sim, command):
+    # Each command says for itself who answered; nothing carries over.
+    by = _responder(command['by']) if 'by' in command else None
+    with trace.answered_by(by):
+        return _record_step(trace, sim, command)
+
+
+def _record_step(trace, sim, command):
     operation, frame_id = command['operation'], command['frame_id']
     node = next((node for node, address in _members(trace) if _frame_id(address) == frame_id), None)
     if node is None:
@@ -265,7 +296,15 @@ def _execute(trace, sim, command):
             raise RecordError('only the root result can be issued; use frame F')
         trace.issue(detail)
     elif operation == 'reduce':
-        trace.reduce_node(node, command['response'], detail)
+        # A response may keep a headword left unexpanded by writing it in
+        # braces as it stood. Other headwords in it stay plain text, as before.
+        try:
+            carried, _ = split_response(sim, node.instances(), command['response'])
+        except HeadwordApplicationError:
+            carried = ()
+        trace.reduce_node(node, command['response'], detail, instances=carried)
+    elif operation == 'braces':
+        trace.set_braces_node(node, position, command['shown'], f'{detail}; position {position}')
     elif operation == 'reopen':
         trace.unreduce_node(node, detail)
     else:
@@ -283,19 +322,31 @@ def _seal(record):
     return _detached(record)
 
 
-def start_record(dictionary, demand, context='') -> dict:
-    """Start from the exact supplied dictionary, demand and question context."""
+def _start(sim, question):
+    by = _responder(question['by']) if 'by' in question else None
+    return Trace.start(sim, question['demand'], by=by)
+
+
+def start_record(dictionary, demand, context='', by=None) -> dict:
+    """Start from the exact supplied dictionary, demand and question context.
+
+    ``by`` says who asks, as in a command. It covers the starting step only.
+    """
     demand = _text(demand, 'starting demand')
     context = _text(context, 'question context', empty=True, maximum=8192)
+    question = {'demand': demand, 'context': context}
+    if by is not None:
+        _responder(by)
+        question['by'] = _detached(by)
     dictionary, sim = _dictionary(dictionary)
     try:
-        trace = Trace.start(sim, demand)
+        trace = _start(sim, question)
         snapshot = _snapshot(trace, sim, -1, 'Trace started')
     except (ValueError, TypeError, IndexError, RecursionError) as exc:
         raise RecordError(str(exc)) from exc
     return _seal({'format': 'vd-trace-record', 'version': 1,
                   'record_id': str(uuid4()), 'producer': producer(),
-                  'dictionary': dictionary, 'question': {'demand': demand, 'context': context},
+                  'dictionary': dictionary, 'question': question,
                   'commands': [], 'events': _events(trace), 'snapshots': [snapshot]})
 
 
@@ -327,7 +378,7 @@ def _replay(record):
     dictionary, sim = _dictionary({'name': record['dictionary']['name'], 'entries': pairs})
     if _canonical(dictionary) != _canonical(record['dictionary']):
         raise RecordError('dictionary digest mismatch')
-    _keys(record['question'], ('demand', 'context'), label='question')
+    _keys(record['question'], ('demand', 'context'), ('by',), label='question')
     _text(record['question']['demand'], 'starting demand')
     _text(record['question']['context'], 'question context', empty=True, maximum=8192)
     if type(record['commands']) is not list or len(record['commands']) > MAX_COMMANDS:
@@ -335,7 +386,7 @@ def _replay(record):
     if (type(record['snapshots']) is not list or len(record['snapshots']) != len(record['commands']) + 1
             or type(record['events']) is not list or len(record['events']) != len(record['commands']) + 1):
         raise RecordError('record must contain one snapshot and event per operation, plus bootstrap')
-    trace = Trace.start(sim, record['question']['demand'])
+    trace = _start(sim, record['question'])
     snapshots = [_snapshot(trace, sim, -1, 'Trace started')]
     metadata_bytes = len(_canonical({key: value for key, value in record.items() if key not in ('snapshots', 'events')}))
     snapshot_bytes = len(_canonical(snapshots[0])) + 2

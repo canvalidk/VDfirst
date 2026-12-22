@@ -9,6 +9,18 @@ It does not decide equivalence, observational fidelity, or theory failure.
 Prototype: which steps are listed, how a choice among definitions is recorded
 and the wording of the statements are provisional. See §9 of
 specs/2026-11-11-record-every-step.md before relying on them.
+
+Since schema 6 the text quoted in evidence follows the brace convention of
+specs/2026-11-15-braces-and-replacement-at-expansion.md: a bare headword is
+still to be expanded, and braces stand round one that has been dealt with,
+by expanding it or by leaving it unexpanded. A supplied input is now always
+a fuller call of the demanded headword; a value enters as a replacement of
+a definition's text and is listed as a meaning preservation.
+
+Since schema 7 every candidate and issued result says who answered the step
+(``by``): a person, an AI or a named tool, as reported by whoever ran the
+trace. None means it was not recorded. See
+specs/2026-12-22-who-answered-each-step.md.
 """
 
 from __future__ import annotations
@@ -17,7 +29,7 @@ from dataclasses import asdict, dataclass
 import json
 from typing import Mapping
 
-from demand import EntryUse, Trace, TraceChange
+from demand import EntryUse, Responder, Trace, TraceChange
 
 
 # The kind of candidate each recorded event kind produces. A reopening carries
@@ -37,8 +49,8 @@ KIND_DESCRIPTIONS = {
     "normalization": "the starting demand states what is asked",
     "entry_application": "a dictionary entry was applied to a demand, which continues as a child demand",
     "entry_recall": "a dictionary entry's text was inserted for a demand as it stands",
-    "left_unexpanded": "a headword was left as plain text, with no entry applied",
-    "supplied_input": "a response was supplied for a demand from outside the dictionary",
+    "left_unexpanded": "a headword was left unexpanded, in braces, with no entry applied",
+    "supplied_input": "a fuller call of the demanded headword was supplied from outside the dictionary",
     "meaning_preservation": "one wording was replaced by another said to mean the same",
 }
 
@@ -65,11 +77,12 @@ class Prediction:
     evidence: TraceChange
     classification: Classification
     verification: str = "unchecked"
+    by: Responder | None = None
 
 
 @dataclass(frozen=True)
 class IssuedResult:
-    """A result the person issued as the trace's answer, frozen when issued.
+    """A result issued as the trace's answer, frozen when issued.
 
     prediction_ids are the candidates the result rested on at that moment.
     Work recorded after the issue does not change them: a result reached by
@@ -85,6 +98,7 @@ class IssuedResult:
     dependency_selection_complete: bool
     evidence: TraceChange
     verification: str = "unchecked"
+    by: Responder | None = None
 
 
 @dataclass(frozen=True)
@@ -101,7 +115,7 @@ class PredictionSet:
     trace_complete: bool
     predictions: tuple[Prediction, ...]
     unrecorded_events: tuple[int, ...]
-    schema_version: int = 5
+    schema_version: int = 7
     scope: str = "recorded trace history"
     coverage_complete: bool = False
     limitations: tuple[str, ...] = (
@@ -113,6 +127,8 @@ class PredictionSet:
         "This is not the full disjunction of alternatives and gives no theory verdict.",
         "An issued result records what it rested on when issued; whether it still stands is not decided here.",
         "Direct Demand mutations bypass recording; use the Trace recording methods.",
+        "Who answered a step is as reported by whoever ran the trace and is not checked; "
+        "null means it was not recorded, not that a person answered.",
     )
     current_prediction_ids: tuple[str, ...] = ()
     historical_prediction_ids: tuple[str, ...] = ()
@@ -159,8 +175,8 @@ def _statement(kind: str, change: TraceChange) -> str:
         left = [repr(argument.headword) for argument in change.after.arguments
                 if argument.position not in already]
         if len(left) == 1:
-            return f"The headword {left[0]} is left as plain text here; no entry is applied to it."
-        return (f"The headwords {', '.join(left)} are left as plain text here; "
+            return f"The headword {left[0]} is left unexpanded here; no entry is applied to it."
+        return (f"The headwords {', '.join(left)} are left unexpanded here; "
                 "no entry is applied to them.")
     if kind == "supplied_input":
         return (
@@ -193,7 +209,7 @@ def build_prediction_set(
             if event.change is None:
                 unrecorded.append(index)
             else:
-                issues.append((index, event.change))
+                issues.append((index, event))
             continue
         kind = STEP_KINDS.get(event.kind)
         if kind is None:
@@ -208,6 +224,7 @@ def build_prediction_set(
             id=claim_id, event_index=index, operation=event.kind,
             kind=kind, statement=_statement(kind, change), evidence=change,
             classification=annotations.get(claim_id, Classification()),
+            by=event.by,
         ))
     unknown = set(annotations) - {claim.id for claim in predictions}
     if unknown:
@@ -227,7 +244,8 @@ def build_prediction_set(
         claim.id for claim in predictions if claim.id not in current_ids
     ) if selection_complete else ()
     issued = []
-    for index, change in issues:
+    for index, event in issues:
+        change = event.change
         rested_on = tuple(f"P{i}" for i in change.dependencies if f"P{i}" in claim_ids)
         earlier_gaps = any(i < index for i in unrecorded)
         issued.append(IssuedResult(
@@ -241,7 +259,7 @@ def build_prediction_set(
                 started and change.dependencies_complete and not earlier_gaps
                 and len(rested_on) == len(change.dependencies)
             ),
-            evidence=change,
+            evidence=change, by=event.by,
         ))
     return PredictionSet(
         result=trace.root.text(), trace_complete=trace.is_complete,
