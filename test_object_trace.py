@@ -1649,3 +1649,297 @@ def test_each_object_says_what_was_recovered():
         "name": "its name, d", "shown": "shown in a wording",
     }
     assert _recovery_text(Recovery("a", "kind", "d")) == "that it is a d"
+
+
+# ── What has no value, and what only shows it ───────────────────────
+
+
+NO_VALUE = """
+members := pair
+pair = [m0, 1]
+m0 = light.mass
+light = new Photon('L')
+f([h|t]) := the start
+"""
+
+
+def test_a_member_without_a_value_does_not_take_the_list_from_what_only_used_it():
+    trace = start(NO_VALUE, "f(members)")
+    trace.open()
+    trace.open("members/E1")
+    trace.answer(at(trace, "the start"), "ok")
+    trace.open("members/E1", "m0")
+    assert (trace.text, trace.set_aside) == ("{ok}", {})
+    shows = trace.places()["members/E1"]
+    assert shows.text == "{[{N/A (Photon(L) does not carry field 'mass')},1]}" and shows.stopped.startswith("N/A")
+    with pytest.raises(ValueError, match="has no value"):
+        trace.answer("members/E1", "a pair")
+
+
+def test_a_result_that_is_a_list_has_no_value_when_a_member_opened_in_it_has_none():
+    trace = start(NO_VALUE, "pair")
+    trace.open()
+    trace.open("root", "0.0")
+    assert trace.text == "N/A (Photon(L) does not carry field 'mass')" and trace.is_complete
+
+
+def test_a_wording_that_stopped_is_not_ready():
+    trace = start(NO_VALUE + "k := m0\n", "see k by members")
+    trace.open("root", "0")
+    trace.open("k/E6")
+    trace.open("root", "1")
+    trace.open("members/E1")
+    trace.open("members/E1", "m0")
+    stopped = {p.place for p in trace.places().values() if p.stopped}
+    assert stopped == {"root", "k/E6", "members/E1"}
+    assert not any(trace.places()[place].ready for place in stopped)
+
+
+@pytest.mark.parametrize("answer, missing", [("5", True), ("[2]", False)])
+def test_a_result_that_stopped_rests_on_what_stopped_it(answer, missing):
+    trace = start("l := pair\npair = [1 | b]\nb := the others\n", "see l")
+    trace.open()
+    trace.open("l/E1")
+    trace.open("l/E1", "b")
+    said = trace.answer("b/E3", answer)
+    trace.issue()
+    issued, = trace.prediction_set().issued
+    assert ("not_a_list" in issued.result) is missing
+    assert trace._claim_of_act[said] in issued.prediction_ids
+    assert any("the others" in m.statement for m in build_hypothesis_set(trace.prediction_set(), "I0").members)
+
+
+def test_a_result_without_a_value_lists_the_object_that_stopped_it():
+    trace = start(NO_VALUE, "see members")
+    trace.open()
+    trace.open("members/E1")
+    trace.open("members/E1", "m0")
+    trace.issue()
+    issued, = trace.prediction_set().issued
+    assert issued.result.startswith("N/A") and [o.kind for o in issued.objects] == ["Photon"]
+    assert len(issued.prediction_ids) == 5
+
+
+@pytest.mark.parametrize("opened", [False, True])
+def test_using_a_list_does_not_rest_on_the_name_of_a_member_that_is_only_shown(opened):
+    trace = start("""
+l := pair
+pair = [body]
+body [one] = new MaterialObject(who)
+body [two] = new MaterialObject('B')
+who := the block
+f([h|t]) := the start
+""", "f(l)")
+    trace.open()
+    trace.open("l/E1")
+    trace.open("l/E1", "body")
+    chosen = trace.choose("body", 3)
+    if opened:
+        trace.open("l/E1", "who")
+    said = trace.answer("root/h0/E6", "ok")
+    trace.issue()
+    issued, = trace.prediction_set().issued
+    assert issued.objects == ()
+    trace.reopen(chosen)
+    assert trace.text == "{ok}" and said not in trace.set_aside
+
+
+@pytest.mark.parametrize("question", ["f(l) by l", "l by f(l)"])
+def test_a_list_both_used_and_shown_is_relied_on_as_it_is_shown(question):
+    trace = start("l := pair\npair = [A]\nA = new Photon(who)\nwho := the lamp\nf([h|t]) := the start\n", question)
+    while closed := [p for p in trace.places().values() if p.kind == "wording" and p.closed]:
+        trace.open(closed[0].place, closed[0].closed[0].name)
+    trace.issue()
+    obj, = trace.prediction_set().issued[0].objects
+    assert {(r.place, r.what) for r in obj.recoveries} == {("root", "shown"), ("l/E1", "name")}
+
+
+def test_a_value_shown_in_a_list_is_not_used_by_a_result_that_only_used_the_list():
+    trace = start("l := pair\npair = [m0]\nm0 := the first\nf([h|t]) := the start\n", "f(l) by m0")
+    trace.open("root", "0")
+    trace.open("root", "1")
+    trace.open("l/E1")
+    trace.open("l/E1", "m0")
+    trace.issue()
+    result = trace.prediction_set()
+    assert [(s.place, s.used_at) for s in result.shared] == [("m0/E3", ("l/E1", "root"))]
+    assert result.issued[0].shared == ()
+
+
+def test_the_wording_a_condition_waits_for_is_what_is_needed():
+    trace = start("c := whether\ne := c\nf = if c then 1 else 2\nd = if e then 1 else 2\n", "see f by d")
+    trace.open("root", "0")
+    trace.open("root", "1")
+    assert {p.place: p.needed for p in trace.to_do()} == {"c/E1": True, "e/E2": True}
+    assert trace.text == "see {if {whether} then 1 otherwise 2} by {if {c} then 1 otherwise 2}"
+
+
+def test_an_object_that_is_open_is_not_in_the_history_when_the_result_does_not_rest_on_it():
+    trace = start("m0 = new Photon('A')\npair = [m0]\nmembers := pair\nf([h|t]) := the start\n", "f(members)")
+    trace.open()
+    trace.open("members/E3")
+    opened = trace.open("members/E3", "m0")
+    trace.issue()
+    result = trace.prediction_set()
+    assert [o.kind for o in result.objects] == ["Photon"] and result.objects_in_history == ()
+    assert result.issued[0].objects == ()
+    trace.reopen(opened)
+    result = trace.prediction_set()
+    assert result.objects == () and [o.kind for o in result.objects_in_history] == ["Photon"]
+
+
+def test_a_value_used_at_two_places_is_shared_also_when_the_result_does_not_rest_on_both():
+    trace = start("w := weight\nm0 := by w\npair = [m0]\nmembers := pair\nf([h|t]) := the w here\n", "f(members)")
+    trace.open()
+    trace.open("members/E4")
+    trace.open("root/h0/E5")
+    trace.open("members/E4", "m0")
+    trace.open("m0/E2")
+    trace.issue()
+    result = trace.prediction_set()
+    assert [(s.place, set(s.used_at)) for s in result.shared] == [("w/E1", {"m0/E2", "root/h0/E5"})]
+    assert result.issued[0].shared == ()
+
+
+@pytest.mark.parametrize("given, entries, users", [
+    ("mass = 5", "f(MaterialObject(p, mass = m)) := see m\ng(MaterialObject(p, mass = m)) := by m\n",
+     ("root/h0/E2", "root/h1/E3")),
+    ("mass = 5", "f(MaterialObject(p, mass = 5)) := heavy\ng(MaterialObject(p, mass = 5)) := thick\n",
+     ("root/h0", "root/h1")),
+    ("set = [1, 2]", "f(MaterialObject(p, set = [h|t])) := some\ng(MaterialObject(p, set = [h|t])) := more\n",
+     ("root/h0", "root/h1")),
+    ("base = new PointParticle('B'), position = 5",
+     "f(MaterialObject(p, position = 5)) := here\ng(MaterialObject(p, position = 5)) := there\n",
+     ("root/h0", "root/h1")),
+])
+def test_a_value_given_to_a_slot_is_shared_however_the_slot_is_read(given, entries, users):
+    trace = start(f"A = new MaterialObject('A', {given})\n{entries}", "f(A) by g(A)")
+    trace.open("root", "0")
+    trace.open("root", "1")
+    shared, = trace.prediction_set().shared
+    assert (shared.value, shared.used_at) == (given.rpartition("= ")[2].replace(" ", ""), users)
+
+
+def test_what_took_a_member_out_of_an_answered_list_used_the_answer():
+    trace = start("head([h|t]) = h\nl := the pair\nh = head(l)\nf := of h\n", "see h by f")
+    trace.open("root", "0")
+    trace.open("root", "1")
+    trace.open("f/E4")
+    trace.answer("l/E2", "[5,6]")
+    assert trace.text == "see {5} by {of {5}}"
+    shared, = trace.prediction_set().shared
+    assert (shared.place, shared.value) == ("l/E2", "[5,6]") and {"root", "f/E4"} <= set(shared.used_at)
+
+
+# ── Entries and questions of every form ─────────────────────────────
+
+
+@pytest.mark.parametrize("mark", ["", " [wall]", " [entail]"])
+def test_an_entry_is_a_wording_whatever_its_label(mark):
+    trace = start(f"k := the case\nf{mark} := so k\n", "f")
+    trace.open()
+    assert trace.text == "{so k}" and not trace.is_complete
+    trace.open("f/E2")
+    trace.answer("f/E2", "done")
+    assert trace.text == "{done}"
+    assert EVALUATOR not in {c.by for c in trace.prediction_set().predictions}
+
+
+@pytest.mark.parametrize("mark", ["", " [wall]", " [entail]"])
+def test_an_entry_that_is_only_a_headword_passes_its_value_on_whatever_its_label(mark):
+    trace = start(f"A = new MaterialObject('A')\nb{mark} := A\nf{mark} := j\nj := the thing\n"
+                  "of(MaterialObject(p)) := it\n", "b by of(b) by f by j")
+    while closed := [p for p in trace.places().values() if p.kind == "wording" and p.closed]:
+        trace.open(closed[0].place, closed[0].closed[0].name)
+    result = trace.prediction_set()
+    assert [(s.place, s.used_at) for s in result.shared] == [
+        ("b/E2", ("root/h1", "root")), ("j/E4", ("f/E3", "root"))]
+    assert {(r.place, r.what) for r in result.objects[0].recoveries} == {("root/h1", "kind"), ("root", "shown")}
+
+
+@pytest.mark.parametrize("question", ["if c then a otherwise b", "if c then a else b"])
+def test_a_question_can_be_a_conditional(question):
+    trace = start("c := whether\na := one\nb := two\n", question)
+    assert trace.places()["root"].kind == "wording" and not trace.is_complete
+    trace.answer("c/E1", "false")
+    trace.issue()
+    assert trace.prediction_set().issued[0].result == "two"
+
+
+@pytest.mark.parametrize("name", ["p", "[p]", "R:p"])
+def test_a_name_that_holds_an_object_with_a_closed_name_is_closed(name):
+    trace = start(f"who := the thing\nA = new MaterialObject(who)\nwrap(MaterialObject(p)) = new Photon({name})\n"
+                  "same(MaterialObject(q)) = q\nshut(q) = new Photon(same(q))\n", "wrap(A)")
+    trace.open()
+    assert not trace.is_complete
+    with pytest.raises(ValueError, match="still has open headwords"):
+        trace.issue()
+    while trace.places()["root"].closed:
+        trace.open("root", trace.places()["root"].closed[0].name)
+    assert "{the thing}" in trace.text and trace.is_complete
+
+
+def test_an_entry_that_names_a_slot_is_not_used_before_the_object_is_known():
+    trace = start("""
+A = new MaterialObject('A', base = b)
+b [light] = new Photon('B')
+b [bare] = new PointParticle('B')
+g(MaterialObject(p, energy = x)) := it has energy
+""", "g(A)")
+    trace.open()
+    assert not trace.is_complete and [(p.place, p.kind) for p in trace.to_do()] == [("b", "choice")]
+    trace.choose("b", 2)
+    assert trace.text == "{it has energy}"
+
+
+@pytest.mark.parametrize("entry, reads", [
+    ("each([h|t]) := now f(h)", "now {f(5)}"),
+    ("each([h|t]) = [f(h)]", "{[{f(5)}]}"),
+    ("each([h|t]) := now g(f(h))", "now {g(f(5))}"),
+    ("each([h|t]) = on(f(h))\non(x) := now g(x)", "now {g(f(5))}"),
+])
+def test_an_answer_rests_on_the_answer_whose_value_a_headword_left_in_it_names(entry, reads):
+    trace = start(f"l := the list\n{entry}\nf(x) := the pull of x\ng(x) := twice x\n", "see each(l)")
+    trace.open()
+    first = trace.answer("l/E1", "[5]")
+    place = ("root/h0/E2/E3" if "on(x)" in entry else "root/h0/E2") if ":=" in entry else "root"
+    trace.leave(place, "0" if ":=" in entry else "0.0")
+    assert (reads if ":=" in entry else f"see {reads}") == trace.places()[place].text
+    said = trace.answer(place, "done")
+    claim = {c.id: c for c in trace.prediction_set().predictions}[trace._claim_of_act[said]]
+    assert trace._claim_of_act[first] in claim.evidence.dependencies
+
+
+def test_an_answer_does_not_rest_on_what_a_headword_left_in_it_comes_to():
+    trace = start("l := the number\nof(0) := none\nof(x) := now g(x)\ng(x) := twice x\n", "see of(l)")
+    trace.open()
+    trace.answer("l/E1", "5")
+    trace.leave("root/h0/E3", "0")
+    said = trace.answer("root/h0/E3", "done")
+    assert trace.places()["root/h0/E3"].text == "now {g(l)}"
+    claim = {c.id: c for c in trace.prediction_set().predictions}[trace._claim_of_act[said]]
+    assert len(claim.evidence.dependencies) == 1  # that g(l) is left unexpanded
+
+
+def test_a_name_that_holds_an_object_with_a_plain_name_is_plain():
+    trace = start("A = new MaterialObject('A')\nlit(MaterialObject(p)) = new Photon(p)\n", "lit(A)")
+    trace.open()
+    assert trace.text == "{Photon(MaterialObject(A))}" and trace.is_complete
+
+
+def test_the_side_of_a_conditional_is_opened_by_the_evaluator():
+    trace = start("l := pair\npair = [if c then k else z]\nc = true\nk = 7\nz = 8\n", "see l", by=CAN)
+    trace.open(by=CAN)
+    trace.open("l/E1", by=CAN)
+    trace.open("l/E1", by=CAN)
+    by = {c.evidence.stimulus: c.by for c in trace.prediction_set().predictions if c.kind == "entry_application"}
+    assert by == {"l": CAN, "pair": CAN, "c": EVALUATOR, "k": EVALUATOR}
+
+
+def test_an_answer_that_cannot_be_read_says_how_to_write_it():
+    trace = start("g(x) := the pull of x\nf := the law\n", "f")
+    trace.open()
+    with pytest.raises(ValueError, match="written in backticks"):
+        trace.answer("f/E2", "g(t) = 9")
+    trace.answer("f/E2", "`g(t)` = 9")
+    assert trace.text == "{`g(t)` = 9}"

@@ -145,7 +145,7 @@ as the implementation/test surface.
   worked out is unsettled: do not build it in. The older `Trace` is unchanged and
   still behind the REPL and the website bridge. Prototype: see
   `specs/2026-12-22-objects-by-need.md`, whose section 10 lists what it leaves open.
-- Expected test result: 972 passing tests and 1 skipped, run with
+- Expected test result: 1,050 passing tests and 1 skipped, run with
   `--ignore=vd_compiler_lab` (that folder has its own requirements).
 - Next likely work: Design 2.1 interaction integration, richer trace
   presentation such as `tree` or `show <headword>`, and any automated

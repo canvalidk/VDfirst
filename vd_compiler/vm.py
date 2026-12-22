@@ -42,6 +42,7 @@ from .ir import (
     compile_dictionary,
     compile_query,
 )
+from .outcomes import ConditionalBranch
 from .record import (
     DerivationRecord,
     EffectTag,
@@ -66,6 +67,7 @@ from .terms import (
     BOX,
     Cell,
     DomainInapplicable,
+    LONGEST_TEXT,
     OpenDemand,
     RecordValue,
     Scalar,
@@ -146,13 +148,18 @@ class Hole:
 
     ``label`` is how the closed expression reads with the actual arguments in
     place. ``node`` and ``cell`` let a handler tell plain text and values the
-    entry's own form already opened from what is still closed.
+    entry's own form already opened from what is still closed. ``values_from``
+    are the steps that made the values written out in the label.
     """
 
-    def __init__(self, label: str, node: IR, cell: Optional[Thunk], opener: Callable[..., Term]) -> None:
+    def __init__(
+        self, label: str, node: IR, cell: Optional[Thunk], opener: Callable[..., Term],
+        values_from: tuple[str, ...] = (),
+    ) -> None:
         self.label = label
         self.node = node
         self.cell = cell
+        self.values_from = values_from
         self.step: Optional[str] = None  # set once opened
         self._opener = opener
 
@@ -170,6 +177,17 @@ def spell(node: IR, env: Mapping[str, Thunk]) -> str:
     A cell's label never changes, so neither does this: it does not depend on
     what has been opened.
     """
+    text = _spell_out(node, env)
+    if len(text) > LONGEST_TEXT:
+        raise TooDeep(f"{_shortened(text)!r} would be more than {LONGEST_TEXT} characters written out")
+    return text
+
+
+def _shortened(text: str) -> str:
+    return text if len(text) <= 300 else f"{text[:200]} … {text[-80:]}"
+
+
+def _spell_out(node: IR, env: Mapping[str, Thunk]) -> str:
     def said(part: IR) -> str:
         return spell(part, env)
 
@@ -198,6 +216,28 @@ def spell(node: IR, env: Mapping[str, Thunk]) -> str:
     if isinstance(node, Assert):
         return said(node.body)
     raise TypeError(f"Unsupported IR node: {node!r}")
+
+
+def _values_from(node: Any, env: Mapping[str, Thunk]) -> tuple[str, ...]:
+    """The steps that made the values written out in how an expression reads."""
+    if isinstance(node, Var):
+        return env[node.name].values_from
+    parts: tuple[Any, ...] = ()
+    if isinstance(node, Call):
+        parts = node.args
+    elif isinstance(node, FieldAccess):
+        parts = (node.target,)
+    elif isinstance(node, Construct):
+        parts = node.parts
+    elif isinstance(node, MakeRecord):
+        parts = (node.obj_id, node.base, *(value for _, value in node.field_overrides))
+    elif isinstance(node, Branch):
+        parts = (node.guard, node.then_br, node.else_br)
+    elif isinstance(node, Residue):
+        parts = node.holes
+    elif isinstance(node, Assert):
+        parts = (node.body,)
+    return tuple(dict.fromkeys(step for part in parts for step in _values_from(part, env)))
 
 
 def _written_out(node: IR, env: Mapping[str, Thunk]) -> bool:
@@ -260,6 +300,8 @@ class VDMachine:
         self.waited_for: set[str] = set()
         # Demands whose arguments were matched against entries.
         self.demands: set[str] = set()
+        # The cells being evaluated now, the outermost first.
+        self._evaluating: list[Thunk] = []
         self._slots = frozenset(name for decl in compiled.records.values() for name in decl.fields)
 
     def source(self, step_id: str) -> str:
@@ -460,7 +502,9 @@ class VDMachine:
         )
 
         if verify:
-            verify_replay(self.compiled, record)
+            verify_replay(
+                self.compiled, record, max_call_depth=self.max_call_depth, prefers_specific=self.prefers_specific,
+            )
             record = DerivationRecord(
                 version=record.version,
                 dictionary_id=record.dictionary_id,
@@ -523,6 +567,8 @@ class VDMachine:
             # parts are closed.
             plain=isinstance(ir_node, (Lit, Construct)),
             literal=_written_out(ir_node, captured_env),
+            among=self._evaluating,
+            values_from=_values_from(ir_node, captured_env),
         )
 
     def _eval(
@@ -632,12 +678,15 @@ class VDMachine:
         address: str,
     ) -> tuple[Term, str]:
         """Open an object: its kind is known, everything in it stays closed."""
+        written_out = _written_out(node.obj_id, env)
         name = Thunk(
             label=self._spell(node.obj_id, env),
             compute=self._closed(lambda: self._eval(node.obj_id, env, f"{address}/id")),
             on_open=self._on_open,
             part_of=(address, NAME_SLOT),
-            plain=_written_out(node.obj_id, env),
+            plain=written_out,
+            literal=written_out,
+            among=self._evaluating,
         )
         record_val = self._build_object(node.ctor, name, address, node.field_overrides, env, node.base)
         return self._record_object(record_val, node.spelling or f"new {node.ctor}({name.label})")
@@ -711,6 +760,7 @@ class VDMachine:
                 ),
                 on_open=on_open,
                 part_of=(address, BASE_SLOT),
+                among=self._evaluating,
             )
         return obj
 
@@ -740,7 +790,10 @@ class VDMachine:
                         bypass_field_cache=True,
                     )
 
-            return Thunk(f"{name}.{fname}", self._closed(compute), on_open=self._on_open, part_of=part_of)
+            return Thunk(
+                f"{name}.{fname}", self._closed(compute), on_open=self._on_open, part_of=part_of,
+                among=self._evaluating,
+            )
         # The kind declares the slot and no entry says what it is.
         symbol = SymRef(name=f"{name}.{fname}", step_id=obj.admission_step)
         return Thunk(
@@ -822,7 +875,9 @@ class VDMachine:
                     value = self._with_slots(value, below, env, place)
                 return value, origin
 
-            inner = Thunk(under.label, compute, on_open=under.on_open, part_of=under.part_of)
+            inner = Thunk(
+                under.label, compute, on_open=under.on_open, part_of=under.part_of, among=self._evaluating,
+            )
         return RecordValue(
             ctor=base.ctor, name=base.name, fields=fields, admission_step=base.admission_step,
             base=inner, kinds=base.kinds, base_fields=base.base_fields, base_given=base.base_given,
@@ -905,7 +960,9 @@ class VDMachine:
                             bypass_field_cache=False,
                         )
 
-                cell = Thunk(node.stem, self._closed(compute, route=()), on_open=self._on_open)
+                cell = Thunk(
+                    node.stem, self._closed(compute, route=()), on_open=self._on_open, among=self._evaluating,
+                )
                 self._zero_arg_cache[node.stem] = cell
             val, origin, _ = cell.force()
             if isinstance(val, OpenDemand) and val.reason == "cycle" and origin is None:
@@ -962,6 +1019,7 @@ class VDMachine:
         ):
             v0 = arg_thunks[0].force()[0]
             if is_halt(v0):
+                self.demands.add(address)
                 return self._halt(address, call_expr, v0)
             if isinstance(v0, RecordValue):
                 f_thunk, asked = self._look_up(v0, stem)
@@ -1108,7 +1166,7 @@ class VDMachine:
 
         if len(self._active_calls) >= self.max_call_depth:
             raise TooDeep(
-                f"{call_expr!r} would be more than {self.max_call_depth} entries inside one another"
+                f"{_shortened(call_expr)!r} would be more than {self.max_call_depth} entries inside one another"
             )
 
         spelled = self.compiled.spelled
@@ -1192,8 +1250,8 @@ class VDMachine:
             val = cell
         if is_halt(val):
             raise _MatchStuck(val, at)
-        if isinstance(val, (SymRef, SymOp)):
-            # No entry says what it is, so it neither fits nor fails to fit.
+        if isinstance(val, (SymRef, SymOp, ConditionalBranch)):
+            # No entry says what it is, or which of two it is, so it neither fits nor fails to fit.
             raise _MatchStuck(unknown_form(val), at)
 
         if isinstance(val, RecordValue) and not isinstance(pat, RecordPat):
@@ -1257,6 +1315,10 @@ class VDMachine:
                     if cell_of is None:
                         self._note_no_slot(asked, fname)
                         raise _MatchFailure(ctor_mismatch=(f"{pat.ctor}.{fname}", val.ctor), at=slot_at)
+                    if cell_of.no_object:
+                        # Then it is not known whether it has the slot, also where that is only named.
+                        assert cell_of.value is not None
+                        raise _MatchStuck(cell_of.value, slot_at)
                     self._match_pattern(fpat, cell_of, bound, entry_id, slot_at, looked_at)
                 except _MatchFailure:
                     for obj in asked:
@@ -1326,7 +1388,7 @@ class VDMachine:
             self._on_open(cell)
             read()
 
-        return Thunk(f"{obj.called}.{slot}", self._closed(read), on_open=on_open)
+        return Thunk(f"{obj.called}.{slot}", self._closed(read), on_open=on_open, among=self._evaluating)
 
     def _eval_residue(
         self,
@@ -1339,10 +1401,12 @@ class VDMachine:
         conditional = (
             node.template == CONDITIONAL and len(node.holes) == 3 and self.compiled.spelled is None
         )
-        passes_on = node.template == "□" and len(node.holes) == 1
         # The automatic readers take a whole value into a wording. A wording that
-        # is only a headword, and the sides of a conditional, just pass it on.
+        # is only a headword, and the sides of a conditional, just pass it on. What
+        # is asked of a wall, or claimed by an [entail] entry, names it.
         reads_whole = getattr(self.handler, "reads_whole_values", True)
+        named = reads_whole and (node.is_wall or node.is_entail)
+        passes_on = node.template == "□" and len(node.holes) == 1 and not named
 
         def hole(idx: int, hole_ir: IR) -> Hole:
             def open_hole(instead: Optional[IR] = None, because: tuple[str, ...] = ()) -> Term:
@@ -1359,7 +1423,7 @@ class VDMachine:
                 return opened[idx]
 
             cell = env[hole_ir.name] if isinstance(hole_ir, Var) else None
-            this = Hole(self._spell(hole_ir, env), hole_ir, cell, open_hole)
+            this = Hole(self._spell(hole_ir, env), hole_ir, cell, open_hole, _values_from(hole_ir, env))
             return this
 
         holes = [hole(i, h) for i, h in enumerate(node.holes)]
@@ -1371,8 +1435,9 @@ class VDMachine:
             ))
 
         # Declarative [entail] entry: force holes, gather upstream entries & WHNF admissions,
-        # and emit a first-class EntailedConsequence without external I/O.
-        if node.is_entail:
+        # and emit a first-class EntailedConsequence without external I/O. For a
+        # reader who opens and answers wordings it is a wording like any other.
+        if node.is_entail and reads_whole:
             from .effects import render_template
             from .outcomes import EntailedConsequence
 
@@ -1394,12 +1459,12 @@ class VDMachine:
                         admission_steps=admissions(),
                     )
                     return val, self._record_step(step)
+                self.note_shown(val)
                 if isinstance(val, EntailedConsequence):
                     filled[idx] = val.proposition
                     upstream_entries.extend(val.via_entries)
                     upstream_witness.extend(val.witness_steps)
                 elif isinstance(val, RecordValue):
-                    self.note_shown(val)
                     filled[idx] = val.obj_id
                 elif isinstance(val, Atom):
                     filled[idx] = val.name
@@ -1464,13 +1529,19 @@ class VDMachine:
         return outcome.value, self._record_step(step)
 
 
-def verify_replay(compiled: CompiledDictionary, record: DerivationRecord) -> bool:
+def verify_replay(
+    compiled: CompiledDictionary, record: DerivationRecord, *, max_call_depth: int = 250,
+    prefers_specific: bool = True,
+) -> bool:
     """Re-execute ``record.questions`` under a read-only Option-A ReplayHandler.
 
     Raises ``ReplayMismatchError`` if any step address, candidate set, stimulus,
     or final answer diverges. Returns ``True`` when replay matches bit-for-bit.
+    The limit and the rule for which entries are offered are those of the run.
     """
-    replay_vm = VDMachine(compiled, ReplayHandler(record))
+    replay_vm = VDMachine(
+        compiled, ReplayHandler(record), max_call_depth=max_call_depth, prefers_specific=prefers_specific,
+    )
     replay_result = replay_vm.run([q.question for q in record.questions], verify=False)
     for orig_q, new_q in zip(record.questions, replay_result.record.questions):
         if orig_q.answer_display != new_q.answer_display:

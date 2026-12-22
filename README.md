@@ -196,4 +196,4 @@ from `workbench.py`. See [the versioned record contract](specs/2026-10-24-trace-
 python -m pytest -q
 ```
 
-Expected baseline: 972 passing tests, 1 skipped (with `--ignore=vd_compiler_lab`).
+Expected baseline: 1,050 passing tests, 1 skipped (with `--ignore=vd_compiler_lab`).

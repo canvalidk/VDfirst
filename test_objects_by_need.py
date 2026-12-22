@@ -818,3 +818,138 @@ body = new MaterialObject('B', position = 1)
 ion = new Ion('I', base = body, position = 2)
 """
     assert calculated(source, "ion.position", "body.position") == ["2", "1"]
+
+
+# ── What cannot be told, asked, checked or printed ──────────────────
+
+
+@pytest.mark.parametrize("base, said", [
+    ("new FreeParticle('B')", "it has a motion"),
+    ("new PointParticle('B')", "it has none"),
+    ("A.charge", "<open:unknown_form: A.charge>"),
+    ("A", "<<loop: A>>"),
+    ("new MaterialObject('B', base = 5)", "N/A (MaterialObject requires base PointParticle, got Scalar)"),
+])
+def test_an_entry_that_names_a_slot_waits_until_it_is_known_whether_there_is_one(base, said):
+    source = KINDS + f"""
+A = new MaterialObject('A', base = {base})
+f(MaterialObject(p, motion = x)) := it has a motion
+f(p) := it has none
+"""
+    machine = VDMachine(
+        compile_dictionary(source), PresentHandler(respond=lambda wording, *a: wording), prefers_specific=True,
+    )
+    assert machine.run(["f(A)"], verify=True).record.questions[0].answer_display == said
+
+
+@pytest.mark.parametrize("order", [("first(l)", "name(A)", "w"), ("w", "first(l)", "name(A)")])
+@pytest.mark.parametrize("mark, value, asked", [
+    ("wall", "l", "[2,7]"), ("wall", "A", "2"), ("wall", "m", "[MaterialObject(2),T:MaterialObject(2)]"),
+    ("entail", "l", "[2,7]"), ("entail", "A", "2"),
+])
+def test_what_a_wall_is_asked_and_what_is_entailed_do_not_depend_on_what_was_opened_before(
+    mark, value, asked, order,
+):
+    source = KINDS + f"""
+n = 1 + 1
+A = new MaterialObject(n)
+l = [n, 7]
+m = [A, T:A]
+first([h|t]) = h
+name(MaterialObject(p)) = p
+w [{mark}] := {value}
+"""
+    for reader in (AutoHandler(ask_wall=lambda wording, entry: 5), PresentHandler(respond=lambda *a: Scalar(5))):
+        if mark == "entail" and isinstance(reader, PresentHandler):
+            continue
+        if isinstance(reader, PresentHandler):
+            source = source.replace("1 + 1", "2")
+        record = VDMachine(compile_dictionary(source), reader).run(list(order), verify=True).record
+        step, = [s for s in record.steps.values() if s.template == "□" and s.address.startswith("w/")]
+        assert step.stimulus == asked
+
+
+def test_a_value_that_is_one_of_two_is_not_ruled_out_as_either():
+    source = KINDS + """
+A = new MaterialObject('A')
+f(q) = if q == 1 then 7 else 8
+g(7) = 'seven'
+g(x) = 'other'
+"""
+    record = VDMachine(compile_dictionary(source), AutoHandler(fork_symbolic_branches=True)).run(["g(f(A.charge))"])
+    assert record.record.questions[0].answer_display.startswith("<open:unknown_form: ConditionalBranch(")
+
+
+@pytest.mark.parametrize("entries", list(permutations(["t(1, y, z) = 1", "t(x, 1, z) = 2", "t(x, y, 1) = 3"])))
+def test_a_loop_is_called_the_same_wherever_it_is_come_upon(entries):
+    source = "c = d + 1\nd = e + 1\ne = c + 1\n" + "\n".join(entries) + "\n"
+    assert calculated(source, "t(c, d, e)") == ["<<loop: c -> d -> e>>"]
+    assert calculated(source, "e", "d", "c") == ["<<loop: c -> d -> e>>"] * 3
+
+
+@pytest.mark.parametrize("source, loop", [
+    ("c = k + d\nd = c + 1\nk = 1\n", "c -> d"),  # k was worked out, and is not in it
+    ("c = f(c)\nf(x) = x + 1\n", "c"),
+])
+def test_a_loop_is_named_by_what_is_in_it_and_nothing_else(source, loop):
+    assert calculated(source, "c") == [f"<<loop: {loop}>>"]
+
+
+def test_a_loop_of_objects_does_not_name_what_only_led_to_it():
+    source = KINDS + "".join(
+        f"{a} = new MaterialObject('{a}', base = {b})\n" for a, b in ("DA", "AB", "BC", "CB")
+    )
+    assert calculated(source, "D.position") == ["<<loop: B -> C>>"]
+
+
+@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+def test_a_loop_of_objects_is_called_the_same_wherever_it_is_come_upon(order):
+    source = KINDS + "A = new MaterialObject('A', base = B)\nB = new MaterialObject('B', base = A)\n"
+    assert calculated(source, *(f"{name}.position" for name in order)) == ["<<loop: A -> B>>"] * 2
+
+
+@pytest.mark.parametrize("question, options, reader", [
+    ("s", {}, {}),
+    ("s + 2", {}, {}),
+    ("either(A.charge)", {}, {"fork_symbolic_branches": True}),
+    ("either(A.charge) + 1", {}, {"fork_symbolic_branches": True}),
+    ("inside(A.charge)", {}, {"fork_symbolic_branches": True}),
+    ("f([A, s])", {}, {}),
+    ("down(300)", {"max_call_depth": 400}, {}),
+    ("which(0)", {"prefers_specific": False}, {"choices": {"which": "any"}}),
+])
+def test_a_run_that_gives_an_answer_can_be_checked(question, options, reader):
+    source = KINDS + """
+A = new MaterialObject('A')
+s = A + 1
+f([h|t]) = h == A
+B = new MaterialObject('B')
+either(q) = if q == 1 then [B, T:B] else A
+inside(q) = if q == 1 then either(q) else 0
+down(0) = 0
+down(n) = down(n - 1)
+which(0) = 1
+which(n) [any] = 2
+"""
+    machine = VDMachine(compile_dictionary(source), AutoHandler(**reader), **options)
+    assert machine.run([question], verify=True).record.replay_verified
+
+
+def test_a_run_with_a_value_that_contains_itself_can_be_checked():
+    source = "l = [l, 2]\nw := l\nhead([[x|y]|z]) := fine\n"
+    machine = VDMachine(compile_dictionary(source), PresentHandler(respond=lambda *a: "yes"))
+    assert machine.run(["head(l)", "w"], verify=True).record.replay_verified
+
+
+@pytest.mark.parametrize("twice", ["z + z", "[z, z]"])
+def test_an_expression_that_doubles_at_every_step_is_given_up_on(twice):
+    with pytest.raises(TooDeep, match="characters written out") as problem:
+        calculated(f"d(0, z) = z\nd(n, z) = d(n - 1, {twice})\n", "d(100, 1)")
+    assert len(str(problem.value)) < 500
+
+
+def test_a_value_with_too_many_parts_in_all_is_not_printed():
+    source = "l0 = 1\n" + "".join(f"l{i} = [l{i - 1}, l{i - 1}]\n" for i in range(1, 60))
+    assert calculated(source, "l3") == ["[[[1,1],[1,1]],[[1,1],[1,1]]]"]
+    with pytest.raises(TooDeep, match="more than 100000 parts"):
+        calculated(source, "l59")

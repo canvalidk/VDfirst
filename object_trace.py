@@ -119,7 +119,11 @@ class Place:
 
 @dataclass(frozen=True)
 class _Shown:
-    """How the value of a place reads. ``left`` are the headwords it names in braces."""
+    """How the value of a place reads. ``left`` are the headwords it names in braces.
+
+    ``halt`` is why it cannot be read, when something opened in it has no
+    value. The value itself does not change with that: a list is still a list.
+    """
 
     text: str
     left: tuple[str, ...] = ()
@@ -127,6 +131,7 @@ class _Shown:
     answered: bool = False
     # Objects it shows that are passed on with it, to be noted where they are read.
     objects: tuple[RecordValue, ...] = ()
+    halt: Optional[Term] = None
 
 
 class _Reader:
@@ -145,6 +150,7 @@ class _Reader:
         self.shown: dict[str, _Shown] = {}
         self.values: dict[str, Term] = {}  # what each wording came to
         self.read: set[tuple[str, str]] = set()  # a wording, and a step it shows as that step reads
+        self.named: dict[str, list[str]] = {}  # a wording, and what made the values its left headwords name
         self.routes: dict[str, tuple[str, ...]] = {}
         self.opened_for: dict[str, tuple[str, ...]] = {}
         self.used: dict[str, list[int]] = {}
@@ -195,13 +201,16 @@ class _Reader:
         text = chunks[0] + "".join(
             wording.hole(str(i), hole) + tail for i, (hole, tail) in enumerate(zip(hole_thunks, chunks[1:]))
         )
-        left, ready = tuple(dict.fromkeys(wording.left)), wording.ready
-        if wording.halt is not None:
+        halt = wording.halt
+        left, ready = tuple(dict.fromkeys(wording.left)), wording.ready and halt is None
+        stopped = display_term(halt) if halt is not None else ""
+        # An entry that is one headword has the value of that headword, whatever has
+        # none among the things opened in it: that is only how it reads here.
+        if halt is not None and (template != "□" or address == ROOT):
             wording.note_objects()
-            stopped = display_term(wording.halt)
             self.places[address] = Place(address, "wording", text, tuple(wording.parts), stopped=stopped)
             self.shown[address] = _Shown(stopped)
-            return ReduceResult(wording.halt, text, EffectTag(kind="pure"))
+            return ReduceResult(halt, text, EffectTag(kind="pure"))
 
         now, answers = text, []
         for number, act in self.at.get(address, ()):
@@ -211,13 +220,14 @@ class _Reader:
                 answers.append(now)
         self.places[address] = Place(
             address, "wording", text, tuple(wording.parts), ready, answers=tuple(answers), left=left,
+            stopped=stopped,
         )
         # A wording that only passes a value on leaves it to be read where it is shown.
         passed_on = template == "□" and address != ROOT and not answers
         if not passed_on:
             wording.note_objects()
         self.shown[address] = _Shown(
-            now, left, ready, bool(answers), tuple(wording.objects) if passed_on else (),
+            now, left, ready, bool(answers), tuple(wording.objects) if passed_on else (), halt,
         )
         if not answers and template == "□" and wording.value is not None:
             # A wording that is one headword and nothing else has its value.
@@ -248,8 +258,9 @@ class _Reader:
                 taken, text, EffectTag(kind="pure"), branch_chosen="then" if value.value else "else",
             )
         self.shown[address] = _Shown(text, ready=False)
-        if wording.halt is not None:
-            return ReduceResult(wording.halt, text, EffectTag(kind="pure"))
+        assert value is not None
+        if is_halt(value) and not isinstance(value, Waiting):
+            return ReduceResult(value, text, EffectTag(kind="pure"))
         # Waiting, or answered with something that is neither true nor false.
         source = self.machine.source(holes[0].step or address)
         if not isinstance(value, Waiting) and source not in self.places:
@@ -302,7 +313,7 @@ class _Wording:
             instead = self.reader.theory.fuller_call(hole.label, act.text) if act.kind == "supply" else None
             return hole(instead, (f"act:{number}",)), hole.step
 
-        return self._closed(name, hole.label, opening)
+        return self._closed(name, hole.label, opening, hole.values_from)
 
     def needed(self, hole: Hole, name: str = "0") -> str:
         """A hole the evaluator opens by itself, shown inside this wording."""
@@ -320,9 +331,7 @@ class _Wording:
             text = self.show(value, name)
             self.value = value
             return "{" + text + "}"
-        self.left += shown.left
-        self.objects += shown.objects
-        self.ready &= shown.ready
+        self._take_in(shown)
         inline = isinstance(hole.node, (Residue, Branch)) and not shown.answered
         return shown.text if inline else "{" + shown.text + "}"
 
@@ -340,6 +349,7 @@ class _Wording:
 
     def _closed(
         self, name: str, label: str, opening: Callable[[int, Act], tuple[Term, Optional[str]]],
+        values_from: tuple[str, ...],
     ) -> str:
         """A closed part: bare until it is opened or left, then in braces."""
         if name not in self.dealt:
@@ -351,6 +361,7 @@ class _Wording:
         if act.kind == "leave":
             self.parts.append(Part(name, label, "left"))
             self.left.append(label)
+            self.reader.named.setdefault(self.place, []).extend(values_from)
             return "{" + label + "}"
         value, step = opening(number, act)
         if step is not None:
@@ -376,10 +387,14 @@ class _Wording:
             text = self.show(value, name)
             self.value = value  # and not that of something shown inside it
             return "{" + text + "}"
+        self._take_in(shown)
+        return "{" + shown.text + "}"
+
+    def _take_in(self, shown: _Shown) -> None:
         self.left += shown.left
         self.objects += shown.objects
         self.ready &= shown.ready
-        return "{" + shown.text + "}"
+        self.halt = self.halt or shown.halt
 
     def show(self, value: Term, name: str) -> str:
         """A value to its outermost form, its closed parts dealt with one by one."""
@@ -424,7 +439,7 @@ class _Wording:
             value, step, _ = cell.force()
             return value, step
 
-        return self._closed(name, cell.label, opening)
+        return self._closed(name, cell.label, opening, cell.values_from)
 
 
 class _State:
@@ -463,16 +478,17 @@ class _State:
     def complete(self) -> bool:
         return bool(self.root.stopped) or self.root.ready
 
-    def behind(self, start: Iterable[str]) -> tuple[set[str], set[int], set[str]]:
+    def behind(self, start: Iterable[str]) -> tuple[dict[str, bool], set[int], set[str]]:
         """What ``start`` rests on, given as steps, choices or acts.
 
         The steps whose value was used, the acts, and the demands whose entry
         was used. ``read:<step>`` is for how a step reads and not only its
         value: the parts of a list are dealt with where it is shown, and what
-        only used the list does not rest on that.
+        only used the list does not rest on that. The steps say which it is:
+        False where only the value of a wording's one headword was used.
         """
         seen: set[str] = set()
-        steps: set[str] = set()
+        steps: dict[str, bool] = {}
         acts: set[int] = set()
         entries: set[str] = set()
         stack = list(start)
@@ -488,17 +504,17 @@ class _State:
             if mark in seen or item not in self.steps:
                 continue
             seen.add(mark)
-            steps.add(item)
             step, used = self.steps[item], self.reader.used.get(item, ())
-            # An object is relied on where something was recovered from it.
-            stack += [recovery.object for recovery in step.recovered]
             wording = self.reader.places.get(item)
-            if not reads and step.template == "□" and wording is not None and not wording.answers:
-                # Only its value, which is that of its one headword.
+            only_value = not reads and step.template == "□" and wording is not None and not wording.answers
+            steps[item] = steps.get(item, False) or not only_value
+            if only_value:
                 acts.update(n for n in used if "0" in self.reader.acts[n].parts)
                 stack.append(f"{item}/h0")
             else:
                 acts.update(used)
+                # An object is relied on where something was recovered from it.
+                stack += [recovery.object for recovery in step.recovered]
                 passed = self.machine.passes_on.get(item)
                 stack += [f"read:{d}" if reads and d == passed else d for d in self.shown_in(item)]
             if step.entry_use is not None:
@@ -512,8 +528,12 @@ class _State:
         return steps, acts, entries
 
     def shown_in(self, place: str) -> list[str]:
-        """What the step at ``place`` depends on, marked where it shows how that reads."""
-        return [f"read:{d}" if (place, d) in self.reader.read else d for d in self.steps[place].dependencies]
+        """What the step at ``place`` depends on, marked where it shows how that reads.
+
+        A headword left unexpanded is shown too, with the values written in it.
+        """
+        depends = [f"read:{d}" if (place, d) in self.reader.read else d for d in self.steps[place].dependencies]
+        return depends + self.reader.named.get(place, [])
 
     def _led_to(self, act: Act) -> list[str]:
         """What ``act`` was done because of: what led to its place, and what it was done to."""
@@ -542,19 +562,29 @@ class _State:
         return act.place != place and place in self.behind(self._led_to(act))[0]
 
     def applied(self, step: str) -> str:
-        """The demand that an opened step came to: where its entry was applied."""
-        while self.steps[step].entry_use is None and step in self.machine.passes_on:
+        """The demand that an opened step came to: where its entry was applied.
+
+        Not past a conditional: which side it takes is the evaluator's doing.
+        """
+        while (
+            self.steps[step].entry_use is None and self.steps[step].kind != "branch"
+            and step in self.machine.passes_on
+        ):
             step = self.machine.passes_on[step]
         return step
 
-    def objects(self, steps: Iterable[str]) -> tuple[OpenedObject, ...]:
+    @property
+    def everything(self) -> dict[str, bool]:
+        """Every step as it stands, in the form ``behind`` gives."""
+        return dict.fromkeys(self.steps, True)
+
+    def objects(self, steps: Mapping[str, bool]) -> tuple[OpenedObject, ...]:
         """The objects opened among ``steps``, with what those steps recovered."""
-        wanted = set(steps)
         found: dict[str, list[Recovery]] = {
-            place: [] for place, step in self.steps.items() if step.kind == "construct" and place in wanted
+            place: [] for place, step in self.steps.items() if step.kind == "construct" and place in steps
         }
         for place, step in self.steps.items():
-            if place not in wanted:
+            if not steps.get(place):
                 continue
             for r in step.recovered:
                 detail = r.detail
@@ -567,27 +597,33 @@ class _State:
             for place, recoveries in found.items()
         )
 
-    def shared(self, steps: Iterable[str]) -> tuple[SharedValue, ...]:
+    def shared(self, steps: Mapping[str, bool]) -> tuple[SharedValue, ...]:
         """Values used by more than one wording or demand, at the place where each is made."""
-        wanted = set(steps)
         users: dict[str, list[str]] = {}
         for place, step in self.steps.items():
-            if place in wanted:
-                for origin in step.dependencies:
-                    # A step that only passes a value on is not a use of it.
+            if place in steps:
+                for origin in step.dependencies if steps[place] else (f"{place}/h0",):
+                    # A step that only passes a value on is not a use of it. A part that has
+                    # no place of its own, such as a member of an answered list, counts for it.
                     if origin != self.machine.passes_on.get(place):
                         users.setdefault(self.machine.source(origin), []).append(self._owner(place))
         # A value written out counts where it is what an entry or a slot is, not as an argument.
         given = {
             self.machine.passes_on.get(place) for place, step in self.steps.items()
-            if step.kind in ("call", "field", "branch") or step.admission_steps
+            if step.kind in ("call", "branch")
         }
         return tuple(
             SharedValue(place, self._reads(place), tuple(dict.fromkeys(users[place])))
             for place, step in self.steps.items()
-            if (step.kind not in ("construct", "literal", "halt") or step.kind == "literal" and place in given)
+            if (step.kind not in ("construct", "literal", "halt")
+                or step.kind == "literal" and (place in given or self._is_slot(place)))
             and len(set(users.get(place, ()))) > 1
         )
+
+    def _is_slot(self, place: str) -> bool:
+        """Whether ``place`` is a slot of an object, given with it or given anew."""
+        made = self.steps.get(place.rpartition(".")[0].removesuffix("/given"))
+        return made is not None and made.kind == "construct"
 
     def _owner(self, place: str) -> str:
         """The wording or demand a step belongs to: a headword opened at ``root/h0`` is part of ``root``."""
@@ -880,7 +916,7 @@ class ObjectTrace:
                 "expand", "entry_application", number,
                 StepEvidence(address, step.expression, use.text, behind, entry=entry), by,
             )
-        for seen in state.objects(state.steps):
+        for seen in state.objects(state.everything):
             known = self._objects_seen.setdefault((seen.place, seen.kind, seen.name), {})
             known.update({_told(r): r for r in seen.recoveries})
 
@@ -904,9 +940,8 @@ class ObjectTrace:
         if unknown:
             raise ValueError(f"unknown prediction IDs: {', '.join(sorted(unknown))}")
         state = self._state
-        steps = state.behind([f"read:{ROOT}"])[0]
         current = self._claims_behind([f"read:{ROOT}"], question=True)
-        now = {(o.place, o.kind, o.name): o for o in state.objects(steps)}
+        now = {(o.place, o.kind, o.name): o for o in state.objects(state.everything)}
         before = []
         for key, recoveries in self._objects_seen.items():
             still = {_told(r) for r in now[key].recoveries} if key in now else set()
@@ -924,7 +959,7 @@ class ObjectTrace:
             historical_prediction_ids=tuple(c.id for c in self._predictions if c.id not in current),
             dependency_selection_complete=True,
             issued=tuple(self._issued),
-            objects=tuple(now.values()), objects_in_history=tuple(before), shared=state.shared(steps),
+            objects=tuple(now.values()), objects_in_history=tuple(before), shared=state.shared(state.everything),
         )
 
     # ── Saving ──────────────────────────────────────────────────────

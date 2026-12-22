@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import re
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
 
 from .ir import CompiledEntry
@@ -27,6 +28,7 @@ from .terms import (
     Tagged,
     Term,
     TermList,
+    Thunk,
     display_term,
     is_halt,
     is_symbolic,
@@ -703,7 +705,7 @@ class PresentHandler:
                     sheets.append(val.name)
             else:
                 # What is only passed on is named as written, whatever was opened before.
-                filled[idx] = read_term(val) if template == "□" else display_term(val)
+                filled[idx] = read_term(val) if template == "□" and not is_wall else display_term(val)
 
         stim = render_template(template, filled, braced=self.braced and not is_wall)
         raw = self.respond(stim, False, is_wall)
@@ -724,21 +726,57 @@ class PresentHandler:
         )
 
 
-def _deserialize_term(data: Any) -> Term:
-    """Reconstruct a primitive/symbolic Term from a serialized StepRecord value."""
+def _objects_in(values: Sequence[Any]) -> dict[str, RecordValue]:
+    """The objects in some values, by the place where each was opened. Opens nothing."""
+    from .outcomes import ConditionalBranch
+
+    found: dict[str, RecordValue] = {}
+    seen: set[int] = set()  # a value may be part of itself
+    stack = list(values)
+    while stack:
+        term = stack.pop()
+        if id(term) in seen:
+            continue
+        seen.add(id(term))
+        if isinstance(term, Thunk):
+            stack.append(term.value)
+        elif isinstance(term, RecordValue):
+            found[term.admission_step] = term
+        elif isinstance(term, Tagged):
+            stack.append(term.value)
+        elif isinstance(term, TermList):
+            stack += term.items
+        elif isinstance(term, SymOp):
+            stack += term.args
+        elif isinstance(term, ConditionalBranch):
+            stack += [value for _, value in term.branches]
+    return found
+
+
+def _deserialize_term(data: Any, objects: Mapping[str, RecordValue] = MappingProxyType({})) -> Term:
+    """Reconstruct a primitive/symbolic Term from a serialized StepRecord value.
+
+    An object is not made again from what was saved of it: ``objects`` are
+    those the run done again has opened for this step.
+    """
+    def inner(part: Any) -> Term:
+        return _deserialize_term(part, objects)
+
     if isinstance(data, dict):
+        if data.get("admission_step") in objects:
+            return objects[data["admission_step"]]
         if "$rat" in data:
             return Scalar(Fraction(data["$rat"][0], data["$rat"][1]))
         if "$atom" in data:
             return Atom(data["$atom"])
         if "$tag" in data:
-            return Tagged(data["$tag"], _deserialize_term(data["value"]))
+            return Tagged(data["$tag"], inner(data["value"]))
         if "$list" in data:
-            return TermList(tuple(_deserialize_term(x) for x in data["$list"]))
+            return TermList(tuple(inner(x) for x in data["$list"]))
         if "$ref" in data:
             return SymRef(data["$ref"], step_id=data.get("step"))
         if "$op" in data:
-            return SymOp(data["$op"], tuple(_deserialize_term(x) for x in data["args"]))
+            return SymOp(data["$op"], tuple(inner(x) for x in data["args"]))
         if "$na" in data:
             return DomainInapplicable(
                 headword=data["headword"],
@@ -756,7 +794,7 @@ def _deserialize_term(data: Any) -> Term:
             )
         from .outcomes import deserialize_outcome
 
-        deser_out = deserialize_outcome(data, _deserialize_term)
+        deser_out = deserialize_outcome(data, inner)
         if deser_out is not None:
             return deser_out
     if isinstance(data, (bool, int, float, str)):
@@ -823,9 +861,11 @@ class ReplayHandler:
         is_conditional = step.branch_chosen is not None
         filled: dict[int, str] = {}
         branch_val: Optional[Term] = None
+        opened: list[Term] = []
 
         for idx in step.forced_holes:
             val = hole_thunks[idx]()
+            opened.append(val)
             if is_conditional and idx > 0:
                 branch_val = val
             else:
@@ -834,7 +874,8 @@ class ReplayHandler:
                 elif is_wall and isinstance(val, Atom):
                     filled[idx] = val.name
                 else:
-                    filled[idx] = read_term(val) if template == "□" else display_term(whole(val))
+                    named = template == "□" and not is_wall
+                    filled[idx] = read_term(val) if named else display_term(whole(val))
 
         if template == "□" and len(hole_thunks) == 1 and step.forced_holes == (0,) and step.reply is None and not is_wall:
             val0 = hole_thunks[0]()
@@ -866,7 +907,7 @@ class ReplayHandler:
                 branch_chosen=step.branch_chosen,
             )
 
-        value = _deserialize_term(step.value_json)
+        value = _deserialize_term(step.value_json, _objects_in(opened))
         return ReduceResult(
             value=value,
             stimulus=reconstructed_stim,

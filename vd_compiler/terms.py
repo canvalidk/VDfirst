@@ -18,12 +18,16 @@ from typing import Any, Callable, Mapping, Optional, Sequence, Union
 BOX = "\ue000"
 # A printed list is opened to its end. One that has not ended by here is given up on.
 LONGEST_PRINTED = 1000
+# The most parts a printed value may have in all, lists inside lists counted.
+MOST_PRINTED = 100_000
 # The most objects that one may be made over, each inside the one before.
 MOST_BASES = 1000
+# The most characters an expression may come to with its arguments written out.
+LONGEST_TEXT = 10_000_000
 
 
 class TooDeep(RuntimeError):
-    """More entries inside one another, or members to print, than the evaluator allows.
+    """More entries inside one another, members to print, or text, than the evaluator allows.
 
     Not a loop: a loop is a value that needs itself, and is found as one. The
     value may exist, so nothing is recorded or kept as if it were known.
@@ -144,7 +148,10 @@ class Thunk:
     slot or name of an object. ``given`` marks a cell that was made with its
     value, and ``plain`` one whose expression is a literal: nothing is closed
     about either. ``by_form`` marks one that was opened because the form of a
-    demand had to be known.
+    demand had to be known. ``no_object`` marks the slot of an object that could
+    not be had, so that it is not known whether there is such a slot. ``among``
+    are the cells being evaluated now, the outermost first. ``values_from`` are
+    the steps that made the values written out in the label.
     """
 
     @classmethod
@@ -155,7 +162,7 @@ class Thunk:
         origin: Optional[str],
         on_open: Optional[Callable[["Thunk"], None]] = None,
     ) -> "Thunk":
-        cell = cls(label, lambda: (value, origin), on_open=on_open)
+        cell = cls(label, lambda: (value, origin), on_open=on_open, values_from=(origin,) if origin else ())
         cell.state, cell.value, cell.origin_step = "forced", value, origin
         cell._compute, cell.given = None, True
         return cell
@@ -165,6 +172,7 @@ class Thunk:
         assert self.value is not None
         cell = Thunk.known(self.label, self.value, self.origin_step, self.on_open)
         cell.given, cell.by_form, cell.part_of = False, True, self.part_of
+        cell.values_from = self.values_from
         return cell
 
     @property
@@ -180,6 +188,8 @@ class Thunk:
                 return not cell.all_text
             if isinstance(cell, Tagged):
                 return closed(cell.value)
+            if isinstance(cell, RecordValue):
+                return closed(cell.name)
             return isinstance(cell, TermList) and (cell.rest is not None or any(map(closed, cell.items)))
 
         return self.literal or (self.given and self.value is not None and not closed(self.value))
@@ -193,6 +203,8 @@ class Thunk:
         part_of: Optional[tuple[str, str]] = None,
         plain: bool = False,
         literal: bool = False,
+        among: Optional[list["Thunk"]] = None,
+        values_from: tuple[str, ...] = (),
     ) -> None:
         self.label = label
         self.on_open = on_open
@@ -201,6 +213,9 @@ class Thunk:
         self.plain = plain
         self.literal = literal  # plain, and so is everything inside it
         self.by_form = False
+        self.no_object = False
+        self.values_from = values_from
+        self.among: list[Thunk] = among if among is not None else []
         self._compute: Optional[Callable[[], tuple[Term, Optional[str]]]] = compute
         self.state: str = "unforced"  # "unforced" | "evaluating" | "forced"
         self.value: Optional[Term] = None
@@ -218,17 +233,10 @@ class Thunk:
             self._opened()
             return self.value, self.origin_step, True
         if self.state == "evaluating":
-            return (
-                OpenDemand(
-                    residual=self.label,
-                    open_holes=(self.label,),
-                    reason="cycle",
-                    cycle_path=(self.label,),
-                ),
-                self.origin_step,
-                False,
-            )
+            ring = self.among[self.among.index(self):]
+            return _loop(*(cell.label for cell in ring)), self.origin_step, False
         self.state = "evaluating"
+        self.among.append(self)
         try:
             assert self._compute is not None
             val, step_id = self._compute()
@@ -241,6 +249,8 @@ class Thunk:
         except BaseException:
             self.state = "unforced"
             raise
+        finally:
+            self.among.pop()
 
     def _opened(self) -> None:
         if self.on_open is not None:
@@ -309,7 +319,7 @@ class RecordValue:
             if not isinstance(value, RecordValue):
                 return value, tuple(asked)
             if value._made_over(asked):
-                return _loop(base.label), tuple(asked)
+                return value._ring(asked), tuple(asked)
             asked.append(value)
         return True, tuple(asked)
 
@@ -322,6 +332,11 @@ class RecordValue:
             raise TooDeep(f"{others[0].ctor}({others[0].called}) is made over more than {MOST_BASES} others")
         return any(self.admission_step == other.admission_step for other in others)
 
+    def _ring(self, others: Sequence["RecordValue"]) -> OpenDemand:
+        """The loop of ``others`` from this object round to itself."""
+        first = next(i for i, other in enumerate(others) if other.admission_step == self.admission_step)
+        return _loop(*(other.base.label for other in others[first:] if other.base is not None))
+
     def all_admission_steps(self) -> tuple[str, ...]:
         return (self.admission_step,)
 
@@ -330,8 +345,13 @@ class RecordValue:
 
         Opens the more general object only when the slot belongs to it. The
         slot itself stays closed. If that object cannot be had, the cell holds
-        the halt that says why.
+        the halt that says why and is marked ``no_object``.
         """
+        def not_known(halt: "Term", origin: Optional[str]) -> Thunk:
+            cell = Thunk.known(field_name, halt, origin)
+            cell.no_object = True
+            return cell
+
         asked = [self]
         while field_name not in asked[-1].fields:
             here = asked[-1]
@@ -342,9 +362,9 @@ class RecordValue:
                 if isinstance(value, Waiting):
                     # The slot waits for it, and does not read as it does.
                     value = Waiting(value.place)
-                return Thunk.known(field_name, value, origin), tuple(asked)
+                return not_known(value, origin), tuple(asked)
             if value._made_over(asked):
-                return Thunk.known(field_name, _loop(here.base.label), None), tuple(asked)
+                return not_known(value._ring(asked), None), tuple(asked)
             asked.append(value)
         return asked[-1].fields[field_name], tuple(asked)
 
@@ -393,8 +413,12 @@ def open_cell(cell: Cell) -> Term:
     return cell.force()[0] if isinstance(cell, Thunk) else cell
 
 
-def _loop(label: str) -> OpenDemand:
-    return OpenDemand(residual=label, open_holes=(label,), reason="cycle", cycle_path=(label,))
+def _loop(*labels: str) -> OpenDemand:
+    """The loop round ``labels``, named the same wherever it was come upon."""
+    ring = [label for i, label in enumerate(labels) if label != labels[i - 1]] or [labels[0]]
+    first = min(range(len(ring)), key=lambda i: ring[i:] + ring[:i])
+    path = (*ring[first:], *ring[:first])
+    return OpenDemand(residual=path[0], open_holes=(path[0],), reason="cycle", cycle_path=path)
 
 
 def unknown_form(term: Term) -> OpenDemand:
@@ -439,18 +463,24 @@ def read_term(term: Term) -> str:
     return display_term(term)
 
 
-def whole(term: Term, inside: Inside = frozenset()) -> Term:
+def whole(term: Term, inside: Inside = frozenset(), printed: Optional[list[None]] = None) -> Term:
     """Open everything a printed value would show, and give the value without cells.
 
     For a reader who needs the whole of it, such as arithmetic or a printed
     answer. Matching never uses this. A halt found inside is given back
     instead. An object is given back itself, with its name opened. A value
-    that is part of itself has no whole: that is a loop.
+    that is part of itself has no whole: that is a loop. ``printed`` counts the
+    parts so far.
     """
+    printed = [] if printed is None else printed
+
     def part(cell: Cell) -> Term:
+        printed.append(None)
+        if len(printed) > MOST_PRINTED:
+            raise TooDeep(f"a value to be printed has more than {MOST_PRINTED} parts")
         if isinstance(cell, Thunk) and cell in inside:
             return _loop(cell.label)
-        return whole(open_cell(cell), inside | {cell} if isinstance(cell, Thunk) else inside)
+        return whole(open_cell(cell), inside | {cell} if isinstance(cell, Thunk) else inside, printed)
 
     if isinstance(term, Tagged):
         inner = part(term.value)

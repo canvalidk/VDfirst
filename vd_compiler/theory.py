@@ -30,6 +30,7 @@ from .ir import (
 )
 from .syntax import Entry, parse_dictionary
 from .terms import BOX, Atom, Scalar, Tagged, Term, TermList
+from .vm import CONDITIONAL
 
 
 WRITINGS = ("brackets", "underscores")
@@ -151,13 +152,17 @@ class Theory:
         """A question: a wording, whose headwords are then dealt with.
 
         With brackets it may also be one expression, such as ``A.mass`` or
-        ``mass(new MaterialObject('A'))``.
+        ``mass(new MaterialObject('A'))``, or a conditional.
         """
         if self.compiled.spelled is None:
             try:
                 return Residue("□", (compile_query(self.compiled, text),), spelling=text)
             except (ValueError, SyntaxError):
                 pass
+            wording = self.read(text)
+            if wording.template == CONDITIONAL:
+                return Residue("□", (wording,), spelling=text)
+            return wording
         return self.read(text)
 
     def other_headwords(self, answer: str, left: Sequence[str]) -> list[str]:
@@ -167,9 +172,16 @@ class Theory:
         """
         if has_form(parse_value(answer)):
             return []
+        rest = answer
         for headword in sorted(left, key=len, reverse=True):
-            answer = answer.replace("{" + headword + "}", " ")
-        return sorted({hole.spelling for hole in self.read(answer).holes})
+            rest = rest.replace("{" + headword + "}", " ")
+        try:
+            return sorted({hole.spelling for hole in self.read(rest).holes})
+        except (ValueError, SyntaxError) as problem:
+            raise ValueError(
+                f"{answer!r} names a headword in a way that cannot be read ({problem}); "
+                "plain text that reads like a headword is written in backticks"
+            ) from problem
 
     def fuller_call(self, demanded: str, supplied: str) -> Call:
         """``supplied`` as another call of the demanded headword, with no fewer arguments.
