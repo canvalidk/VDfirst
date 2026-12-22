@@ -120,7 +120,11 @@ as the implementation/test surface.
   no field; the quoted text follows this convention. Prototype: see
   `specs/2026-11-15-braces-and-replacement-at-expansion.md`, whose section 10
   lists what it leaves open.
-- Expected test result: 633 passing tests.
+- `hypothesis_set.build_hypothesis_set(prediction_set)` is the first piece of
+  the organizing layer: for one issued result it sorts the steps it rested on
+  into the prediction, the theory side and the members. It reads the record
+  and changes nothing. See `specs/2026-11-12-hypothesis-set-view.md`.
+- Expected test result: 643 passing tests.
 - Next likely work: Design 2.1 interaction integration, richer trace
   presentation such as `tree` or `show <headword>`, and any automated
   compression-on-resolve UX if it is still wanted.
