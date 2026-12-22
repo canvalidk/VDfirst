@@ -16,6 +16,7 @@ from typing import Any, Callable, Mapping, Optional, Protocol, Sequence, Union
 from .ir import CompiledEntry
 from .record import DerivationRecord, EffectTag
 from .terms import (
+    BOX,
     Atom,
     DomainInapplicable,
     OpenDemand,
@@ -29,6 +30,8 @@ from .terms import (
     display_term,
     is_halt,
     is_symbolic,
+    read_term,
+    whole,
 )
 
 
@@ -89,7 +92,7 @@ def render_template(
         else:
             out.append("□")
         out.append(tail)
-    return "".join(out)
+    return "".join(out).replace(BOX, "□")
 
 
 def _to_exact_number(term: Term) -> Optional[Union[int, Fraction, float]]:
@@ -259,6 +262,7 @@ class AutoHandler:
                 val = thunk()
                 forced_idx.append(idx)
                 if is_halt(val):
+                    filled[idx] = display_term(val)
                     stim = render_template(template, filled)
                     return ReduceResult(
                         value=val,
@@ -307,8 +311,8 @@ class AutoHandler:
                     from .outcomes import ConditionalBranch
 
                     cond_s = display_term(cond)
-                    then_val = hole_thunks[1]()
-                    else_val = hole_thunks[2]()
+                    then_val = whole(hole_thunks[1]())
+                    else_val = whole(hole_thunks[2]())
                     full_stim = render_template(
                         template,
                         {0: cond_s, 1: display_term(then_val), 2: display_term(else_val)},
@@ -349,6 +353,7 @@ class AutoHandler:
 
         # 4. Zero-hole literal / stock constant
         if len(hole_thunks) == 0:
+            template = template.replace(BOX, "□")
             if template.strip() == "the zero vector":
                 return ReduceResult(
                     value=Scalar(0),
@@ -685,6 +690,7 @@ class PresentHandler:
             val = thunk()
             forced.append(idx)
             if is_halt(val):
+                filled[idx] = display_term(val)
                 stim = render_template(template, filled, braced=self.braced and not is_wall)
                 return ReduceResult(value=val, stimulus=stim, effect=EffectTag(kind="pure"), forced_holes=tuple(forced))
             if is_wall and isinstance(val, RecordValue):
@@ -696,7 +702,8 @@ class PresentHandler:
                 if val.name not in sheets:
                     sheets.append(val.name)
             else:
-                filled[idx] = display_term(val)
+                # What is only passed on is named as written, whatever was opened before.
+                filled[idx] = read_term(val) if template == "□" else display_term(val)
 
         stim = render_template(template, filled, braced=self.braced and not is_wall)
         raw = self.respond(stim, False, is_wall)
@@ -827,7 +834,7 @@ class ReplayHandler:
                 elif is_wall and isinstance(val, Atom):
                     filled[idx] = val.name
                 else:
-                    filled[idx] = display_term(val)
+                    filled[idx] = read_term(val) if template == "□" else display_term(whole(val))
 
         if template == "□" and len(hole_thunks) == 1 and step.forced_holes == (0,) and step.reply is None and not is_wall:
             val0 = hole_thunks[0]()

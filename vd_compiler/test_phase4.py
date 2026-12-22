@@ -160,10 +160,11 @@ def test_b6_free_photon_entailed_uniform_motion_vs_domain_inapplicable():
     assert isinstance(um, EntailedConsequence)
     assert "uniform motion of photon in inertial-frame" in um.proposition
     assert len(um.via_entries) == 3  # uniform-motion -> free-particle-law -> inertial-frame-axiom
-    # FreeParticle(photon) & PointParticle(photon) irreducibly forced in provenance cone!
+    # FreeParticle(photon) is irreducibly forced in the provenance cone. That it is a
+    # PointParticle is told by its declaration, so that object stays closed.
     ctors = {(c, o) for _, c, o in res.record.questions[0].forced_constructors}
     assert ("FreeParticle", "photon") in ctors
-    assert ("PointParticle", "photon") in ctors
+    assert ("PointParticle", "photon") not in ctors
     assert ("MaterialObject", "photon") not in ctors
 
     # 2. photon.uniform-motion shares the exact same EntailedConsequence

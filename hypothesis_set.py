@@ -14,7 +14,10 @@ For an issued result the view holds:
   by the dictionary. A supplied input may be wrong, a substitution may not
   preserve meaning, a headword left as plain text may have needed its entry,
   and a definition chosen among several may be the wrong one;
-* the question, listed apart.
+* the question, listed apart;
+* for a trace run by the evaluator, the objects that were opened on the way,
+  each with what was recovered from it. An opened object is what the run went
+  through. It is not a claim that could fail, so it is never a member.
 
 Each part says who answered it, when the record does. What a member claims is
 the same whoever answered: a calculator's sum is a member just as a person's
@@ -33,7 +36,7 @@ from dataclasses import asdict, dataclass
 import json
 
 from demand import Responder
-from prediction_set import IssuedResult, Prediction, PredictionSet
+from prediction_set import IssuedResult, OpenedObject, Prediction, PredictionSet, Recovery
 
 
 MEMBER_KINDS = {
@@ -97,6 +100,7 @@ class HypothesisSet:
         "Who answered a step is as reported, not checked; null means it was not recorded.",
     )
     issued_by: Responder | None = None
+    objects: tuple[OpenedObject, ...] = ()
 
     def counts(self) -> dict[str, int]:
         out = {"theory": len(self.theory)}
@@ -116,6 +120,10 @@ class HypothesisSet:
         data = asdict(self)
         data["counts"] = self.counts()
         data["answered_by"] = self.answered_by()
+        for listed, item in zip(data["objects"], self.objects):
+            listed["only_ruled_out"] = item.only_ruled_out
+        if not self.objects:
+            del data["objects"]
         return json.loads(json.dumps(data, ensure_ascii=False))
 
     def to_json(self) -> str:
@@ -151,6 +159,12 @@ class HypothesisSet:
                 + (f"  [{_by_label(member.by)}]" if recorded else "")
                 for member in group
             ]
+        if self.objects:
+            lines += ["", f"Objects opened on the way ({len(self.objects)}), not members:"]
+            for item in self.objects:
+                got = "; ".join(dict.fromkeys(_recovery_text(r) for r in item.recoveries)) or "nothing recovered"
+                apart = "  [opened only to rule out an entry]" if item.only_ruled_out else ""
+                lines.append(f"    {item.kind}({item.name})  {got}{apart}")
         lines += ["", "Question, listed apart: " + "; ".join(self.question)]
         if recorded:
             lines.append("Members by who answered: " + ", ".join(
@@ -167,6 +181,24 @@ class HypothesisSet:
 
 def _by_label(by: Responder | None) -> str:
     return "not recorded" if by is None else by.label()
+
+
+def _recovery_text(recovery: Recovery) -> str:
+    if recovery.what == "kind":
+        return f"that it is a {recovery.detail}" + (f", for {recovery.entry}" if recovery.entry else "")
+    if recovery.what == "ruled-out":
+        return f"that it is not {recovery.detail}, ruling out {recovery.entry}"
+    if recovery.what == "not-kind":
+        return f"that it is not a {recovery.detail}, which it had to be"
+    if recovery.what == "base":
+        return f"the more general object it is made over, {recovery.detail}"
+    if recovery.what == "slot":
+        return f"its {recovery.detail}"
+    if recovery.what == "no-slot":
+        return f"that it has no {recovery.detail}"
+    if recovery.what == "name":
+        return f"its name, {recovery.detail}"
+    return "shown in a wording"
 
 
 def _choice(claim: Prediction) -> str:
@@ -239,4 +271,5 @@ def build_hypothesis_set(prediction_set: PredictionSet, issued_id: str | None = 
         question=tuple(question), entries_used=tuple(sorted(entries.items())),
         steps_used=len(used), steps_in_history=len(prediction_set.predictions) - len(used),
         record_complete=issued.dependency_selection_complete, issued_by=issued.by,
+        objects=getattr(issued, "objects", ()),
     )

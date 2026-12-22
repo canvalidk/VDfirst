@@ -46,3 +46,6 @@ current code are the implementation contract.
   is never typed at a headword; what a website client must handle.
 - `2026-12-22-who-answered-each-step.md` - every step can say whether a person,
   an AI or a named tool answered it; the hypothesis set shows it.
+- `2026-12-22-objects-by-need.md` - objects opened by need to weak head normal
+  form, kinds declared apart from the dictionary, and a trace that records which
+  objects a run opened and what it recovered from them.

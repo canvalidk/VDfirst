@@ -1,19 +1,29 @@
-"""Pass 4: Lazy Call-by-Need Thunk + Algebraic-Effect Virtual Machine.
+"""The evaluator: weak head normal form, by need.
 
-Executes a ``CompiledDictionary`` under any ``EffectHandler`` (automatic,
-interactive ``PresentHandler``, or pure Option-A ``ReplayHandler``) with:
-- Call-by-need sharing for arguments, zero-arg entries, and lazy record fields.
+Executes a ``CompiledDictionary`` under any ``EffectHandler`` (automatic, the
+interactive ``PresentHandler``, ``ReplayHandler``, or the log of an
+``ObjectTrace``) with:
+
+- Every argument, part of a value, slot, name and headword without arguments
+  held closed in a cell and evaluated at most once, when something needs it.
+- Entries matched one by one, their arguments left to right, opening an
+  argument only when the match reaches it.
+- A step depending on every cell it opened, whatever it opened it for, and
+  saying what it recovered from each object.
+- Places named by the dictionary, the question and the entries chosen, never by
+  the order of work.
 - Cycle detection (``<<loop>>`` -> ``OpenDemand(reason="cycle")``).
-- Pattern-directed ``Pick`` (scrutinizing only patterned argument positions).
-- WHNF constructor-forcing on ``RecordValue`` patterns and field projections,
-  putting object admission steps irreducibly inside the causal provenance cone.
-- Built-in Option-A replay equivalence verification (``verify_replay``).
+- Replay verification (``verify_replay``).
+
+See ``specs/2026-12-22-objects-by-need.md``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Mapping, Optional, Sequence, Union
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+import sys
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from .effects import AutoHandler, EffectHandler, ReplayHandler, ReplayMismatchError
 from .ir import (
@@ -32,7 +42,14 @@ from .ir import (
     compile_dictionary,
     compile_query,
 )
-from .record import DerivationRecord, EffectTag, EntryUseRecord, QuestionOutcome, StepRecord
+from .record import (
+    DerivationRecord,
+    EffectTag,
+    EntryUseRecord,
+    QuestionOutcome,
+    RecoveryRecord,
+    StepRecord,
+)
 from .syntax import (
     ConsPat,
     EmptyListPat,
@@ -41,10 +58,13 @@ from .syntax import (
     RecordPat,
     TagPat,
     VarPat,
+    format_pattern,
     pattern_is_scrutinizing,
 )
 from .terms import (
     Atom,
+    BOX,
+    Cell,
     DomainInapplicable,
     OpenDemand,
     RecordValue,
@@ -55,9 +75,15 @@ from .terms import (
     Term,
     TermList,
     Thunk,
+    TooDeep,
+    Waiting,
     display_term,
     is_halt,
+    read_term,
     serialize_term,
+    show_cell,
+    unknown_form,
+    whole,
 )
 
 
@@ -70,9 +96,132 @@ class RunResult:
     witness_state: Optional[Any] = None
 
 
+# What of an object a cell is, when it is not one of its slots.
+NAME_SLOT = "(name)"
+BASE_SLOT = "(base)"
+# The place of a question. A headword of this name is at ``root()`` instead.
+QUESTION = "root"
+CONDITIONAL = "if □ then □ otherwise □"
+
+
 class _MatchFailure(Exception):
-    def __init__(self, *, ctor_mismatch: Optional[tuple[str, str]] = None) -> None:
+    """The form of an argument rules the entry out. ``at`` is as for ``_MatchStuck``."""
+
+    def __init__(
+        self, *, ctor_mismatch: Optional[tuple[str, str]] = None, at: tuple[Union[int, str], ...] = (),
+    ) -> None:
         self.ctor_mismatch = ctor_mismatch
+        self.at = at
+
+
+class _MatchStuck(Exception):
+    """The form of an argument the match needs is not known.
+
+    ``at`` is where in the call it stands: the argument, then the part of it.
+    """
+
+    def __init__(self, halt: Term, at: tuple[Union[int, str], ...]) -> None:
+        self.halt = halt
+        self.at = at
+
+
+@dataclass
+class _Frame:
+    """What the step being worked on has opened and recovered so far.
+
+    ``matching`` is the entry being matched, when that is what it is opened for.
+    """
+
+    opened: list[str] = field(default_factory=list)
+    recovered: list[RecoveryRecord] = field(default_factory=list)
+    matching: str = ""
+
+    def note(self, recovery: RecoveryRecord) -> None:
+        if recovery not in self.recovered:
+            self.recovered.append(recovery)
+
+
+class Hole:
+    """One hole of a wording, as a handler sees it. Calling it opens it.
+
+    ``label`` is how the closed expression reads with the actual arguments in
+    place. ``node`` and ``cell`` let a handler tell plain text and values the
+    entry's own form already opened from what is still closed.
+    """
+
+    def __init__(self, label: str, node: IR, cell: Optional[Thunk], opener: Callable[..., Term]) -> None:
+        self.label = label
+        self.node = node
+        self.cell = cell
+        self.step: Optional[str] = None  # set once opened
+        self._opener = opener
+
+    def __call__(self, instead: Optional[IR] = None, because: tuple[str, ...] = ()) -> Term:
+        """Open it. ``instead`` is evaluated in its place, a fuller call say.
+
+        ``because`` is added to what led to the places inside it.
+        """
+        return self._opener(instead, because)
+
+
+def spell(node: IR, env: Mapping[str, Thunk]) -> str:
+    """How an expression reads with its parameters replaced by their arguments.
+
+    A cell's label never changes, so neither does this: it does not depend on
+    what has been opened.
+    """
+    def said(part: IR) -> str:
+        return spell(part, env)
+
+    if isinstance(node, Lit):
+        return display_term(node.value)
+    if isinstance(node, Var):
+        return env[node.name].label
+    if isinstance(node, Call):
+        return node.stem + (f"({', '.join(said(a) for a in node.args)})" if node.args else "")
+    if isinstance(node, FieldAccess):
+        return f"{said(node.target)}.{node.field}"
+    if isinstance(node, Construct):
+        parts = [said(part) for part in node.parts]
+        if node.kind == "tag":
+            return f"{node.tag}:{parts[0]}"
+        return "[" + ("|" if node.kind == "cons" else ",").join(parts) + "]"
+    if isinstance(node, MakeRecord):
+        given = "".join(f", {name} = {said(value)}" for name, value in node.field_overrides)
+        base = f", base = {said(node.base)}" if node.base is not None else ""
+        return f"new {node.ctor}({said(node.obj_id)}{base}{given})"
+    if isinstance(node, Branch):
+        return f"if {said(node.guard)} then {said(node.then_br)} otherwise {said(node.else_br)}"
+    if isinstance(node, Residue):
+        chunks = [chunk.replace(BOX, "□") for chunk in node.template.split("□")]
+        return chunks[0] + "".join(said(h) + tail for h, tail in zip(node.holes, chunks[1:]))
+    if isinstance(node, Assert):
+        return said(node.body)
+    raise TypeError(f"Unsupported IR node: {node!r}")
+
+
+def _written_out(node: IR, env: Mapping[str, Thunk]) -> bool:
+    """Whether an expression is plain text or a value through and through, with nothing to open."""
+    if isinstance(node, Var):
+        return env[node.name].all_text
+    return isinstance(node, Lit) or isinstance(node, Construct) and all(_written_out(p, env) for p in node.parts)
+
+
+@contextmanager
+def _room_for(depth: int) -> Iterator[None]:
+    """Let Python nest far enough for ``depth`` entries inside one another.
+
+    So the evaluator's own limit is the one that is met. Expressions nested
+    very deep in one entry can still need more, and that is the same error.
+    """
+    before = sys.getrecursionlimit()
+    sys.setrecursionlimit(max(before, 1000 + 20 * depth))
+    try:
+        yield
+    except RecursionError as problem:
+        raise TooDeep("the expressions are nested deeper than can be worked out") from problem
+    finally:
+        sys.setrecursionlimit(before)
 
 
 class VDMachine:
@@ -84,27 +233,156 @@ class VDMachine:
         handler: EffectHandler,
         *,
         max_call_depth: int = 250,
+        prefers_specific: bool = True,
     ) -> None:
+        """``prefers_specific``: of the entries that fit, drop those that a more
+        specific one also covers. Without it every entry that fits is offered,
+        so the evaluator never chooses.
+        """
         self.compiled = compiled
         self.handler = handler
         self.max_call_depth = max_call_depth
+        self.prefers_specific = prefers_specific
+        # Entries applied and objects opened, in the order it happened.
+        self.journal: list[tuple[str, str]] = []
         self._steps: dict[str, StepRecord] = {}
         self._step_order: list[str] = []
         self._zero_arg_cache: dict[str, Thunk] = {}
-        self._field_address_counts: dict[str, int] = {}
         self._active_calls: list[str] = []
+        self._frames: list[_Frame] = [_Frame()]
+        # What led to the place being worked on: the steps whose values decided
+        # the entries used on the way to it, and ``choice:<place>`` for a choice.
+        # A closed expression keeps the route it was made on.
+        self.route: tuple[str, ...] = ()
+        # A step that only passes a value on, and the step the value is from.
+        self.passes_on: dict[str, str] = {}
+        # Places a demand cannot go on without.
+        self.waited_for: set[str] = set()
+        # Demands whose arguments were matched against entries.
+        self.demands: set[str] = set()
+        self._slots = frozenset(name for decl in compiled.records.values() for name in decl.fields)
+
+    def source(self, step_id: str) -> str:
+        """The step where the value of ``step_id`` was first made."""
+        while step_id in self.passes_on:
+            step_id = self.passes_on[step_id]
+        return step_id
+
+    def _pass(self, address: str, origin: Optional[str]) -> None:
+        if origin is not None and origin != address:
+            self.passes_on[address] = origin
+
+    @contextmanager
+    def _on_route(self, route: tuple[str, ...]) -> Iterator[None]:
+        before, self.route = self.route, route
+        try:
+            yield
+        finally:
+            self.route = before
+
+    def _closed(
+        self, compute: Callable[[], tuple[Term, Optional[str]]], route: Optional[tuple[str, ...]] = None,
+    ) -> Callable[[], tuple[Term, Optional[str]]]:
+        """``compute``, to be run later on the route it is made on now."""
+        kept = self.route if route is None else route
+
+        def run() -> tuple[Term, Optional[str]]:
+            with self._on_route(kept):
+                return compute()
+
+        return run
 
     def _record_step(self, step: StepRecord) -> str:
+        """Record a step, with everything opened while it was worked on."""
         if step.address in self._steps:
             raise RuntimeError(f"Duplicate runtime step address: {step.address!r}")
+        frame = self._frames[-1]
+        step = replace(
+            step,
+            dependencies=tuple(
+                d for d in dict.fromkeys([*step.dependencies, *frame.opened]) if d != step.address
+            ),
+            recovered=tuple(frame.recovered),
+        )
         self._steps[step.address] = step
         self._step_order.append(step.address)
         return step.address
 
-    def _unique_field_address(self, base_key: str) -> str:
-        count = self._field_address_counts.get(base_key, 0)
-        self._field_address_counts[base_key] = count + 1
-        return base_key if count == 0 else f"{base_key}#{count}"
+    @contextmanager
+    def _working(self) -> Iterator[None]:
+        """What is opened inside belongs to the step recorded inside."""
+        self._frames.append(_Frame())
+        try:
+            yield
+        finally:
+            self._frames.pop()
+
+    def _on_open(self, cell: Thunk) -> None:
+        """A cell was opened: the step being worked on depends on its value."""
+        frame = self._frames[-1]
+        if cell.origin_step is not None and cell.origin_step not in frame.opened:
+            frame.opened.append(cell.origin_step)
+        if cell.part_of is None or (isinstance(cell.value, Waiting) and cell.value.text is None):
+            # Not of an object, or nothing to recover until an entry is chosen.
+            return
+        object_place, slot = cell.part_of
+        if slot == NAME_SLOT:
+            frame.note(RecoveryRecord(object_place, "name", entry=frame.matching))
+        elif slot == BASE_SLOT:
+            frame.note(RecoveryRecord(object_place, "base", cell.label, frame.matching))
+        else:
+            frame.note(RecoveryRecord(object_place, "slot", slot, frame.matching))
+
+    def note_shown(self, value: Term) -> None:
+        """An object is shown in the wording being worked on, itself or in a list or tagged value."""
+        if isinstance(value, RecordValue):
+            self._frames[-1].note(RecoveryRecord(value.admission_step, "shown"))
+        elif isinstance(value, Tagged) and not isinstance(value.value, Thunk):
+            self.note_shown(value.value)
+        elif isinstance(value, TermList):
+            for item in value.items:
+                if not isinstance(item, Thunk):
+                    self.note_shown(item)
+
+    def _note_no_slot(self, asked: Sequence[RecordValue], slot: str) -> None:
+        for obj in asked:
+            self._frames[-1].note(
+                RecoveryRecord(obj.admission_step, "no-slot", slot, self._frames[-1].matching)
+            )
+
+    def _halt(self, address: str, expression: str, halt: Term) -> tuple[Term, str]:
+        """``expression`` cannot go on because of ``halt``."""
+        if isinstance(halt, Waiting):
+            # What it waits for is not what it reads as.
+            halt = Waiting(halt.place)
+        return halt, self._record_step(
+            StepRecord(
+                address=address,
+                kind="halt",
+                expression=expression,
+                value_display=display_term(halt),
+                value_json=serialize_term(halt),
+            )
+        )
+
+    def evaluate(self, node: IR, address: str = QUESTION) -> tuple[Term, str]:
+        """Evaluate one compiled question to its outermost form."""
+        with _room_for(self.max_call_depth):
+            return self._eval(node, {}, address)
+
+    @property
+    def opened_here(self) -> tuple[str, ...]:
+        """The steps whose values the step being worked on has opened so far."""
+        return tuple(self._frames[-1].opened)
+
+    def _spell(self, node: IR, env: Mapping[str, Thunk]) -> str:
+        if self.compiled.spelled is not None and isinstance(node, Call):
+            return node.spelling
+        return spell(node, env)
+
+    def steps(self) -> dict[str, StepRecord]:
+        """The steps recorded so far, in the order they finished."""
+        return {address: self._steps[address] for address in self._step_order}
 
     def run(
         self,
@@ -118,18 +396,21 @@ class VDMachine:
         for idx, q_text in enumerate(questions):
             ir_q = compile_query(self.compiled, q_text)
             addr = f"root/q{idx}"
-            val, root_step = self._eval(ir_q, env={}, address=addr)
-            answers.append(val)
-            q_outcomes.append(
-                QuestionOutcome(
-                    question=q_text,
-                    root_step=root_step,
-                    answer_display=display_term(val),
-                    answer_json=serialize_term(val),
-                    provenance_steps=(),
-                    forced_constructors=(),
+            with _room_for(self.max_call_depth):
+                val, root_step = self._eval(ir_q, env={}, address=addr)
+                val, root_step = self._show_answer(val, root_step, q_text, addr)
+                answers.append(val)
+                q_outcomes.append(
+                    QuestionOutcome(
+                        question=q_text,
+                        root_step=root_step,
+                        # An object is named as written, whatever was opened before.
+                        answer_display=read_term(val) if isinstance(val, RecordValue) else display_term(val),
+                        answer_json=serialize_term(val),
+                        provenance_steps=(),
+                        forced_constructors=(),
+                    )
                 )
-            )
 
         # Freeze Option-B witness registry (if attached) into immutable Option-A W_final.
         witness_state: Optional[Any] = None
@@ -200,21 +481,60 @@ class VDMachine:
     # Core IR Evaluation
     # ------------------------------------------------------------------
 
+    def _show_answer(
+        self, val: Term, step_id: str, question: str, address: str,
+    ) -> tuple[Term, str]:
+        """Print an answer: open the parts of a list or tagged value it shows."""
+        if not isinstance(val, (TermList, Tagged)):
+            return val, step_id
+        with self._working():
+            shown = whole(val)
+            if shown == val:
+                return val, step_id
+            return shown, self._record_step(
+                StepRecord(
+                    address=f"{address}/shown",
+                    kind="halt" if is_halt(shown) else "literal",
+                    expression=question,
+                    value_display=display_term(shown),
+                    value_json=serialize_term(shown),
+                    dependencies=(step_id,),
+                )
+            )
+
     def _make_thunk(
         self,
         ir_node: IR,
         env: Mapping[str, Thunk],
         address: str,
+        *,
+        part_of: Optional[tuple[str, str]] = None,
     ) -> Thunk:
+        # A parameter passed on is the same cell, not a new one round it.
+        if isinstance(ir_node, Var) and part_of is None:
+            return env[ir_node.name]
         captured_env = dict(env)
-
-        def compute() -> tuple[Term, Optional[str]]:
-            val, step_id = self._eval(ir_node, captured_env, address)
-            return val, step_id
-
-        return Thunk(label=ir_node.spelling or address, compute=compute)
+        return Thunk(
+            label=self._spell(ir_node, captured_env),
+            compute=self._closed(lambda: self._eval(ir_node, captured_env, address)),
+            on_open=self._on_open,
+            part_of=part_of,
+            # A list or tagged value written out is a value already; only its
+            # parts are closed.
+            plain=isinstance(ir_node, (Lit, Construct)),
+            literal=_written_out(ir_node, captured_env),
+        )
 
     def _eval(
+        self,
+        node: IR,
+        env: Mapping[str, Thunk],
+        address: str,
+    ) -> tuple[Term, str]:
+        with self._working():
+            return self._eval_node(node, env, address)
+
+    def _eval_node(
         self,
         node: IR,
         env: Mapping[str, Thunk],
@@ -233,14 +553,13 @@ class VDMachine:
         if isinstance(node, Var):
             thunk = env[node.name]
             val, origin, was_cached = thunk.force()
-            deps = (origin,) if origin is not None else ()
+            self._pass(address, origin)
             step = StepRecord(
                 address=address,
                 kind="link" if was_cached and origin is not None else "parameter",
                 expression=node.name,
                 value_display=display_term(val),
                 value_json=serialize_term(val),
-                dependencies=deps,
                 target_step=origin if was_cached else None,
             )
             return val, self._record_step(step)
@@ -259,7 +578,7 @@ class VDMachine:
 
         if isinstance(node, Branch):
             res = Residue(
-                template="if □ then □ otherwise □",
+                template=CONDITIONAL,
                 holes=(node.guard, node.then_br, node.else_br),
                 is_wall=False,
                 entry_id="",
@@ -282,34 +601,18 @@ class VDMachine:
         env: Mapping[str, Thunk],
         address: str,
     ) -> tuple[Term, str]:
-        deps: list[str] = []
-        vals: list[Term] = []
-        for idx, part in enumerate(node.parts):
-            v, step_id = self._eval(part, env, f"{address}/c{idx}")
-            deps.append(step_id)
-            if is_halt(v):
-                return v, self._record_step(
-                    StepRecord(
-                        address=address,
-                        kind="halt",
-                        expression=node.spelling,
-                        value_display=display_term(v),
-                        value_json=serialize_term(v),
-                        dependencies=tuple(deps),
-                    )
-                )
-            vals.append(v)
-
+        """A list, pair or tagged value. Its parts stay closed."""
+        cells = tuple(
+            self._make_thunk(part, env, f"{address}/c{idx}")
+            for idx, part in enumerate(node.parts)
+        )
         if node.kind == "tag":
             assert node.tag is not None
-            result: Term = Tagged(node.tag, vals[0])
+            result: Term = Tagged(node.tag, cells[0])
         elif node.kind == "list":
-            result = TermList(tuple(vals))
+            result = TermList(cells)
         elif node.kind == "cons":
-            hd, tl = vals
-            if not isinstance(tl, TermList):
-                raise ValueError(f"Cons tail must be a list, got {display_term(tl)!r}")
-            result = TermList((hd, *tl.items))
+            result = TermList(cells[:1], cells[1])
         else:
             raise ValueError(f"Unknown Construct kind: {node.kind!r}")
 
@@ -319,7 +622,6 @@ class VDMachine:
             expression=node.spelling,
             value_display=display_term(result),
             value_json=serialize_term(result),
-            dependencies=tuple(deps),
         )
         return result, self._record_step(step)
 
@@ -329,169 +631,204 @@ class VDMachine:
         env: Mapping[str, Thunk],
         address: str,
     ) -> tuple[Term, str]:
-        decl = self.compiled.records[node.ctor]
-        deps: list[str] = []
+        """Open an object: its kind is known, everything in it stays closed."""
+        name = Thunk(
+            label=self._spell(node.obj_id, env),
+            compute=self._closed(lambda: self._eval(node.obj_id, env, f"{address}/id")),
+            on_open=self._on_open,
+            part_of=(address, NAME_SLOT),
+            plain=_written_out(node.obj_id, env),
+        )
+        record_val = self._build_object(node.ctor, name, address, node.field_overrides, env, node.base)
+        return self._record_object(record_val, node.spelling or f"new {node.ctor}({name.label})")
 
-        # 1. Force object ID
-        id_val, id_step = self._eval(node.obj_id, env, f"{address}/id")
-        deps.append(id_step)
-        if is_halt(id_val):
-            return id_val, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=node.spelling,
-                    value_display=display_term(id_val),
-                    value_json=serialize_term(id_val),
-                    dependencies=tuple(deps),
-                )
+    def _record_object(self, obj: RecordValue, expression: str) -> tuple[Term, str]:
+        self.journal.append(("object", obj.admission_step))
+        return obj, self._record_step(
+            StepRecord(
+                address=obj.admission_step,
+                kind="construct",
+                expression=expression,
+                value_display=display_term(obj),
+                value_json=serialize_term(obj),
+                ctor=obj.ctor,
+                obj_id=obj.called,
+                allocated_fields=obj.all_field_names(),
+                admission_steps=obj.all_admission_steps(),
             )
-        if isinstance(id_val, Scalar) and isinstance(id_val.value, str):
-            obj_id = id_val.value
-        elif isinstance(id_val, Atom):
-            obj_id = id_val.name
-        else:
-            obj_id = display_term(id_val)
+        )
 
-        # 2. Construct layered base record if `extends` is declared
-        base_rec: Optional[RecordValue] = None
-        base_was_auto = False
-        if decl.extends is not None:
-            if node.base is not None:
-                bval, bstep = self._eval(node.base, env, f"{address}/base")
-                deps.append(bstep)
-                if is_halt(bval):
-                    return bval, self._record_step(
-                        StepRecord(
-                            address=address,
-                            kind="halt",
-                            expression=node.spelling,
-                            value_display=display_term(bval),
-                            value_json=serialize_term(bval),
-                            dependencies=tuple(deps),
-                        )
-                    )
-                if not isinstance(bval, RecordValue) or not bval.has_ctor(decl.extends):
-                    actual = bval.ctor if isinstance(bval, RecordValue) else type(bval).__name__
-                    na = DomainInapplicable(
-                        headword=node.ctor,
-                        args=(obj_id,),
-                        expected_ctor=decl.extends,
-                        actual_ctor=actual,
-                        reason=f"{node.ctor} requires base {decl.extends}, got {actual}",
-                    )
-                    return na, self._record_step(
-                        StepRecord(
-                            address=address,
-                            kind="halt",
-                            expression=node.spelling,
-                            value_display=display_term(na),
-                            value_json=serialize_term(na),
-                            dependencies=tuple(deps),
-                        )
-                    )
-                base_rec = bval
-            else:
-                # Auto-construct layered base record with the same obj_id
-                base_ir = MakeRecord(
-                    ctor=decl.extends,
-                    obj_id=Lit(Atom(obj_id), spelling=obj_id),
-                    spelling=f"new {decl.extends}({obj_id})",
-                )
-                bval, bstep = self._eval_make_record(base_ir, env, f"{address}/base/{decl.extends}")
-                deps.append(bstep)
-                assert isinstance(bval, RecordValue)
-                base_rec = bval
-                base_was_auto = True
+    def _build_object(
+        self,
+        ctor: str,
+        name: Thunk,
+        address: str,
+        given: Sequence[tuple[str, IR]],
+        env: Mapping[str, Thunk],
+        base_ir: Optional[IR],
+        self_box: Optional[list[RecordValue]] = None,
+    ) -> RecordValue:
+        """An object with its slots closed.
 
-        # 3. Allocate lazy Thunk slots for every declared field on this record
-        override_map = dict(node.field_overrides)
-        captured_env = dict(env)
-        fields_dict: dict[str, Thunk] = {}
-        inherited_entails = base_rec.entailed_fields if base_rec is not None else ()
-        all_entails = tuple(dict.fromkeys([*inherited_entails, *decl.entails]))
-        record_val = RecordValue(
-            ctor=node.ctor,
-            obj_id=obj_id,
-            fields=fields_dict,
+        ``self_box`` is set for the object of the more general kind inside
+        another: its slots then ask about the outer object.
+        """
+        decl = self.compiled.records[ctor]
+        chain = self.compiled.record_chain(ctor)
+        supplied = dict(given)
+        captured = dict(env)
+        obj = RecordValue(
+            ctor=ctor,
+            name=name,
+            fields={},
             admission_step=address,
-            base=base_rec,
-            entailed_fields=all_entails,
+            kinds=tuple(d.name for d in reversed(chain)),
+            base_fields=self.compiled.all_fields_of(decl.extends) if decl.extends is not None else (),
+            base_given=base_ir is not None,
+            entailed_fields=tuple(dict.fromkeys(e for d in chain for e in d.entails)),
             _field_order=decl.fields,
+            _self_box=self_box if self_box is not None else [],
         )
-        # Open-recursion self binding: auto-constructed base layers dispatch inherited
-        # fields with `self` bound to the outermost extended RecordValue.
-        if base_rec is not None and base_was_auto:
-            base_rec.retarget_self(record_val)
-
-        # Propagate overrides targeting base fields into the base record if freshly built
-        if base_rec is not None:
-            for fname, f_ir in override_map.items():
-                if fname not in decl.fields:
-                    found = base_rec.lookup_field(fname)
-                    if found is not None:
-                        target_base = base_rec
-                        while target_base is not None and fname not in target_base.fields:
-                            target_base = target_base.base
-                        if target_base is not None:
-                            f_addr = self._unique_field_address(f"{obj_id}.{fname}")
-                            target_base.fields[fname] = self._make_thunk(f_ir, captured_env, f_addr)
-
         for fname in decl.fields:
-            f_addr = self._unique_field_address(f"{obj_id}.{fname}")
-            if fname in override_map:
-                fields_dict[fname] = self._make_thunk(override_map[fname], captured_env, f_addr)
-            elif fname in self.compiled.entries_by_stem:
-                # Default lazy field dispatches through Pick(fname, [self_record])!
-                # This lets a headword carry BOTH triplet corners AND walls on the same record.
-                def _make_dispatch_thunk(
-                    _fname: str = fname,
-                    _faddr: str = f_addr,
-                    _rec: RecordValue = record_val,
-                ) -> Thunk:
-                    def compute() -> tuple[Term, Optional[str]]:
-                        dyn_self = _rec._self_box[0]
-                        self_thunk = Thunk(
-                            label=f"{dyn_self.ctor}({dyn_self.obj_id})",
-                            compute=lambda: (dyn_self, dyn_self.admission_step),
-                        )
-                        self_thunk.state = "forced"
-                        self_thunk.value = dyn_self
-                        self_thunk.origin_step = dyn_self.admission_step
-                        val, sid = self._eval_stem_call(
-                            stem=_fname,
-                            arg_thunks=(self_thunk,),
-                            arg_spellings=(dyn_self.obj_id,),
-                            call_expr=f"{dyn_self.obj_id}.{_fname}",
-                            address=_faddr,
-                            bypass_field_cache=True,
-                        )
-                        return val, sid
+            obj.fields[fname] = self._slot(obj, fname, supplied.get(fname), captured)
 
-                    return Thunk(label=f"{_rec.obj_id}.{_fname}", compute=compute)
+        if decl.extends is not None:
+            passed_on = tuple((f, ir) for f, ir in given if f not in decl.fields)
+            checked = _Frame()
 
-                fields_dict[fname] = _make_dispatch_thunk()
-            else:
-                # Field declared on record without a dictionary headword yet -> symbolic SymRef
-                sym = SymRef(name=f"{obj_id}.{fname}", step_id=address)
-                fields_dict[fname] = Thunk(
-                    label=f"{obj_id}.{fname}",
-                    compute=lambda _s=sym, _a=address: (_s, _a),
-                )
+            def on_open(cell: Thunk) -> None:
+                self._on_open(cell)
+                # Whoever opens it, now or later, relies on what was asked of it.
+                frame = self._frames[-1]
+                frame.opened += [step for step in checked.opened if step not in frame.opened]
+                for recovery in checked.recovered:
+                    frame.note(replace(recovery, entry=frame.matching))
 
-        step = StepRecord(
-            address=address,
-            kind="construct",
-            expression=node.spelling or f"new {node.ctor}({obj_id})",
-            value_display=display_term(record_val),
-            value_json=serialize_term(record_val),
-            dependencies=tuple(deps),
-            ctor=node.ctor,
-            obj_id=obj_id,
-            allocated_fields=record_val.all_field_names(),
-            admission_steps=record_val.all_admission_steps(),
+            obj.base = Thunk(
+                label=f"{decl.extends}({name.label})" if base_ir is None else self._spell(base_ir, captured),
+                compute=self._closed(
+                    lambda: self._open_base(obj, decl.extends, passed_on, captured, base_ir, checked)
+                ),
+                on_open=on_open,
+                part_of=(address, BASE_SLOT),
+            )
+        return obj
+
+    def _slot(
+        self, obj: RecordValue, fname: str, given: Optional[IR], env: Mapping[str, Thunk],
+    ) -> Thunk:
+        """The closed cell of one slot: a value given with the object, else its headword."""
+        place = f"{obj.admission_step}.{fname}"
+        part_of = (obj.admission_step, fname)
+        if given is not None:
+            return self._make_thunk(given, env, place, part_of=part_of)
+        name = obj.called
+        # A headword answers for a slot when it takes the object and nothing else.
+        clauses = self.compiled.entries_by_stem.get(fname)
+        if clauses and clauses[0].arity == 1:
+            def compute() -> tuple[Term, Optional[str]]:
+                # An object of the more general kind inside another asks about the outer one.
+                outer = obj._self_box[0]
+                itself = Thunk.known(read_term(outer), outer, outer.admission_step, self._on_open)
+                with self._working():
+                    return self._eval_stem_call(
+                        stem=fname,
+                        arg_thunks=(itself,),
+                        arg_spellings=(outer.called,),
+                        call_expr=f"{outer.called}.{fname}",
+                        address=place,
+                        bypass_field_cache=True,
+                    )
+
+            return Thunk(f"{name}.{fname}", self._closed(compute), on_open=self._on_open, part_of=part_of)
+        # The kind declares the slot and no entry says what it is.
+        symbol = SymRef(name=f"{name}.{fname}", step_id=obj.admission_step)
+        return Thunk(
+            f"{name}.{fname}",
+            lambda: (symbol, obj.admission_step),
+            on_open=self._on_open,
+            part_of=part_of,
         )
-        return record_val, self._record_step(step)
+
+    def _open_base(
+        self,
+        obj: RecordValue,
+        kind: str,
+        given: Sequence[tuple[str, IR]],
+        env: Mapping[str, Thunk],
+        base_ir: Optional[IR],
+        checked: _Frame,
+    ) -> tuple[Term, Optional[str]]:
+        """Open the object of the more general kind that ``obj`` was made over.
+
+        ``checked`` gets what had to be opened and asked to tell whether a
+        supplied one is of ``kind``.
+        """
+        assert isinstance(obj.name, Thunk)
+        if base_ir is None:
+            with self._working():
+                inner = self._build_object(
+                    kind, obj.name, f"{obj.admission_step}/base/{kind}", given, env, None,
+                    self_box=obj._self_box,
+                )
+                return self._record_object(inner, f"new {kind}({obj.name.label})")
+
+        value, step_id = self._eval(base_ir, env, f"{obj.admission_step}/base")
+        if is_halt(value):
+            return value, step_id
+        if isinstance(value, (SymRef, SymOp)):
+            return unknown_form(value), step_id
+        checked.opened, checked.recovered = [], []
+        self._frames.append(checked)
+        try:
+            told, asked = value.is_a(kind) if isinstance(value, RecordValue) else (False, ())
+        finally:
+            self._frames.pop()
+        if not isinstance(told, bool):
+            return told, step_id
+        if not told or len(asked) > 1:
+            # Its own kind did not tell, or it is of the wrong one.
+            for item in asked:
+                checked.note(RecoveryRecord(item.admission_step, "kind" if told else "not-kind", kind))
+        if not told:
+            actual = value.ctor if isinstance(value, RecordValue) else type(value).__name__
+            return DomainInapplicable(
+                headword=obj.ctor,
+                args=(obj.called,),
+                expected_ctor=kind,
+                actual_ctor=actual,
+                reason=f"{obj.ctor} requires base {kind}, got {actual}",
+            ), step_id
+        return (self._with_slots(value, dict(given), env, obj.admission_step) if given else value), step_id
+
+    def _with_slots(
+        self, base: RecordValue, given: Mapping[str, IR], env: Mapping[str, Thunk], place: str,
+    ) -> RecordValue:
+        """``base`` with some slots given anew. ``base`` itself is not changed."""
+        here = {f: ir for f, ir in given.items() if f in base.fields}
+        below = {f: ir for f, ir in given.items() if f not in base.fields}
+        fields = dict(base.fields)
+        for fname, ir_node in here.items():
+            fields[fname] = self._make_thunk(
+                ir_node, env, f"{place}/given.{fname}", part_of=(base.admission_step, fname)
+            )
+        inner = base.base
+        if below and inner is not None:
+            under = inner
+
+            def compute() -> tuple[Term, Optional[str]]:
+                value, origin, _ = under.force()
+                if isinstance(value, RecordValue):
+                    value = self._with_slots(value, below, env, place)
+                return value, origin
+
+            inner = Thunk(under.label, compute, on_open=under.on_open, part_of=under.part_of)
+        return RecordValue(
+            ctor=base.ctor, name=base.name, fields=fields, admission_step=base.admission_step,
+            base=inner, kinds=base.kinds, base_fields=base.base_fields, base_given=base.base_given,
+            entailed_fields=base.entailed_fields, _field_order=base._field_order,
+            _self_box=base._self_box,
+        )
 
     def _eval_field_access(
         self,
@@ -499,75 +836,48 @@ class VDMachine:
         env: Mapping[str, Thunk],
         address: str,
     ) -> tuple[Term, str]:
-        # Step 1 (Irreducible WHNF): force target expression to a RecordValue!
+        """Read a slot. The object has to be opened for it."""
+        expression = self._spell(node, env)
         target_val, target_step = self._eval(node.target, env, f"{address}/obj")
+        self._frames[-1].opened.append(target_step)
         if is_halt(target_val):
-            return target_val, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=node.spelling,
-                    value_display=display_term(target_val),
-                    value_json=serialize_term(target_val),
-                    dependencies=(target_step,),
-                )
-            )
+            return self._halt(address, expression, target_val)
         if not isinstance(target_val, RecordValue):
-            na = DomainInapplicable(
+            return self._halt(address, expression, DomainInapplicable(
                 headword=node.field,
-                args=(display_term(target_val),),
+                args=(read_term(target_val),),
                 expected_ctor=node.expected_ctor or "Record",
                 actual_ctor=type(target_val).__name__,
-                reason=f"Cannot project field {node.field!r} from non-record {display_term(target_val)!r}",
-            )
-            return na, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=node.spelling,
-                    value_display=display_term(na),
-                    value_json=serialize_term(na),
-                    dependencies=(target_step,),
-                )
-            )
+                reason=f"Cannot project field {node.field!r} from non-record {read_term(target_val)!r}",
+            ))
 
-        found = target_val.lookup_field(node.field)
-        if found is None:
-            na = DomainInapplicable(
+        field_thunk, asked = self._look_up(target_val, node.field)
+        if field_thunk is None:
+            self._note_no_slot(asked, node.field)
+            return self._halt(address, expression, DomainInapplicable(
                 headword=node.field,
-                args=(target_val.obj_id,),
+                args=(target_val.called,),
                 expected_ctor=node.expected_ctor or f"Record with field {node.field}",
                 actual_ctor=target_val.ctor,
-                reason=f"{target_val.ctor}({target_val.obj_id}) does not carry field {node.field!r}",
-            )
-            return na, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=node.spelling,
-                    value_display=display_term(na),
-                    value_json=serialize_term(na),
-                    dependencies=(target_step,),
-                    admission_steps=target_val.all_admission_steps(),
-                )
-            )
+                reason=f"{target_val.ctor}({target_val.called}) does not carry field {node.field!r}",
+            ))
 
-        field_thunk, adm_steps = found
         val, origin, was_cached = field_thunk.force()
-        deps_list = [target_step]
-        if origin is not None and origin not in deps_list:
-            deps_list.append(origin)
+        self._pass(address, origin)
         step = StepRecord(
             address=address,
             kind="field",
             expression=node.spelling,
             value_display=display_term(val),
             value_json=serialize_term(val),
-            dependencies=tuple(deps_list),
             target_step=origin if was_cached else None,
-            admission_steps=adm_steps,
+            admission_steps=tuple(obj.admission_step for obj in asked),
         )
         return val, self._record_step(step)
+
+    def _look_up(self, obj: RecordValue, slot: str) -> tuple[Optional[Thunk], tuple[RecordValue, ...]]:
+        """As ``lookup_field``, and nothing is opened for a slot that no kind declares."""
+        return obj.lookup_field(slot) if slot in self._slots else (None, (obj,))
 
     def _eval_call(
         self,
@@ -575,60 +885,52 @@ class VDMachine:
         env: Mapping[str, Thunk],
         address: str,
     ) -> tuple[Term, str]:
-        # Zero-arg calls share their lazy thunk per run (matching call-by-need semantics).
+        # A headword without arguments means one thing for the whole run. Its
+        # place is its own name, whichever wording asks for it first.
+        if self.compiled.spelled is not None:
+            return self._eval_spelled_call(node, address)
         if not node.args:
-            cached_thunk = self._zero_arg_cache.get(node.stem)
-            if cached_thunk is not None:
-                val, origin, was_cached = cached_thunk.force()
-                if was_cached and origin is not None:
-                    step = StepRecord(
-                        address=address,
-                        kind="link",
-                        expression=node.spelling or node.stem,
-                        value_display=display_term(val),
-                        value_json=serialize_term(val),
-                        dependencies=(origin,),
-                        target_step=origin,
-                    )
-                    return val, self._record_step(step)
-                if isinstance(val, OpenDemand) and val.reason == "cycle":
-                    return val, self._record_step(
-                        StepRecord(
-                            address=address,
-                            kind="halt",
-                            expression=node.spelling or node.stem,
-                            value_display=display_term(val),
-                            value_json=serialize_term(val),
+            cell = self._zero_arg_cache.get(node.stem)
+            if cell is None:
+                place = node.stem if node.stem != QUESTION else f"{QUESTION}()"
+
+                def compute() -> tuple[Term, Optional[str]]:
+                    with self._working():
+                        return self._eval_stem_call(
+                            stem=node.stem,
+                            arg_thunks=(),
+                            arg_spellings=(),
+                            call_expr=node.stem,
+                            address=place,
+                            bypass_field_cache=False,
                         )
-                    )
 
-            def _compute_zero() -> tuple[Term, Optional[str]]:
-                v, sid = self._eval_stem_call(
-                    stem=node.stem,
-                    arg_thunks=(),
-                    arg_spellings=(),
-                    call_expr=node.spelling or node.stem,
+                cell = Thunk(node.stem, self._closed(compute, route=()), on_open=self._on_open)
+                self._zero_arg_cache[node.stem] = cell
+            val, origin, _ = cell.force()
+            if isinstance(val, OpenDemand) and val.reason == "cycle" and origin is None:
+                return self._halt(address, node.stem, val)
+            self._pass(address, origin)
+            return val, self._record_step(
+                StepRecord(
                     address=address,
-                    bypass_field_cache=False,
+                    kind="link",
+                    expression=node.spelling or node.stem,
+                    value_display=display_term(val),
+                    value_json=serialize_term(val),
+                    target_step=origin,
                 )
-                return v, sid
-
-            thunk = Thunk(label=node.stem, compute=_compute_zero)
-            self._zero_arg_cache[node.stem] = thunk
-            val, origin, _ = thunk.force()
-            assert origin is not None
-            return val, origin
+            )
 
         arg_thunks = tuple(
             self._make_thunk(arg, env, f"{address}/a{i}")
             for i, arg in enumerate(node.args)
         )
-        arg_spellings = tuple(arg.spelling or f"arg{i}" for i, arg in enumerate(node.args))
         return self._eval_stem_call(
             stem=node.stem,
             arg_thunks=arg_thunks,
-            arg_spellings=arg_spellings,
-            call_expr=node.spelling or node.stem,
+            arg_spellings=tuple(cell.label for cell in arg_thunks),
+            call_expr=self._spell(node, env),
             address=address,
             bypass_field_cache=False,
         )
@@ -645,169 +947,134 @@ class VDMachine:
     ) -> tuple[Term, str]:
         clauses = self.compiled.entries_by_stem.get(stem)
         if not clauses:
-            od = OpenDemand(residual=call_expr, open_holes=(stem,), reason="missing_entry")
-            return od, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=call_expr,
-                    value_display=display_term(od),
-                    value_json=serialize_term(od),
-                )
+            return self._halt(
+                address, call_expr,
+                OpenDemand(residual=call_expr, open_holes=(stem,), reason="missing_entry"),
             )
 
-        # If this is a 1-arg call and the argument is (or evaluates to when scrutinized) a
-        # RecordValue that owns `stem` as a field thunk, share that field thunk directly!
-        if not bypass_field_cache and len(arg_thunks) == 1:
-            needs_scrutiny = any(pattern_is_scrutinizing(c.patterns[0]) for c in clauses)
-            arg0 = arg_thunks[0]
-            if arg0.state == "forced" or needs_scrutiny:
-                v0, s0, _ = arg0.force()
-                if is_halt(v0):
-                    return v0, self._record_step(
+        # An entry that looks at the object opens it, and an object that has this
+        # headword as a slot then answers from the slot. An entry with a plain
+        # parameter opens nothing and is used as written, whatever is open already.
+        if (
+            not bypass_field_cache
+            and len(arg_thunks) == 1
+            and any(pattern_is_scrutinizing(c.patterns[0]) for c in clauses)
+        ):
+            v0 = arg_thunks[0].force()[0]
+            if is_halt(v0):
+                return self._halt(address, call_expr, v0)
+            if isinstance(v0, RecordValue):
+                f_thunk, asked = self._look_up(v0, stem)
+                if f_thunk is None:
+                    # The entries are matched against ``v0`` itself below.
+                    self._note_no_slot(asked[1:], stem)
+                else:
+                    f_val, f_origin, _ = f_thunk.force()
+                    if isinstance(f_val, OpenDemand) and f_val.reason == "cycle":
+                        return self._halt(address, call_expr, f_val)
+                    self._pass(address, f_origin)
+                    return f_val, self._record_step(
                         StepRecord(
-                            address=address,
-                            kind="halt",
-                            expression=call_expr,
-                            value_display=display_term(v0),
-                            value_json=serialize_term(v0),
-                            dependencies=(s0,) if s0 else (),
-                        )
-                    )
-                if isinstance(v0, RecordValue):
-                    found_field = v0.lookup_field(stem)
-                    if found_field is not None:
-                        f_thunk, adm_steps = found_field
-                        f_val, f_origin, f_cached = f_thunk.force()
-                        if isinstance(f_val, OpenDemand) and f_val.reason == "cycle":
-                            cycle_od = OpenDemand(
-                                residual=call_expr,
-                                open_holes=(call_expr,),
-                                reason="cycle",
-                                cycle_path=(*self._active_calls, f"{v0.obj_id}.{stem}"),
-                            )
-                            return cycle_od, self._record_step(
-                                StepRecord(
-                                    address=address,
-                                    kind="halt",
-                                    expression=call_expr,
-                                    value_display=display_term(cycle_od),
-                                    value_json=serialize_term(cycle_od),
-                                    admission_steps=adm_steps,
-                                )
-                            )
-                        deps_l = [d for d in (s0, f_origin) if d is not None]
-                        step = StepRecord(
                             address=address,
                             kind="link",
                             expression=call_expr,
                             value_display=display_term(f_val),
                             value_json=serialize_term(f_val),
-                            dependencies=tuple(dict.fromkeys(deps_l)),
                             target_step=f_origin,
-                            admission_steps=adm_steps,
+                            admission_steps=tuple(obj.admission_step for obj in asked),
                         )
-                        return f_val, self._record_step(step)
-
-        # Pattern-match clauses (lazily: force only positions where >=1 clause scrutinizes!).
-        matching: list[tuple[CompiledEntry, dict[str, Thunk], list[str], list[str]]] = []
-        ctor_mismatches: list[tuple[str, str]] = []
-        scrutinize_positions = {
-            pos
-            for clause in clauses
-            for pos, pat in enumerate(clause.patterns)
-            if pattern_is_scrutinizing(pat)
-        }
-        forced_args: dict[int, tuple[Term, Optional[str]]] = {}
-        for pos in sorted(scrutinize_positions):
-            v, sid, _ = arg_thunks[pos].force()
-            if is_halt(v):
-                return v, self._record_step(
-                    StepRecord(
-                        address=address,
-                        kind="halt",
-                        expression=call_expr,
-                        value_display=display_term(v),
-                        value_json=serialize_term(v),
-                        dependencies=(sid,) if sid else (),
                     )
-                )
-            forced_args[pos] = (v, sid)
 
+        self.demands.add(address)
+        # Which entries fit. All are tried, because a choice between several has
+        # to be offered; each opens only what its own match reaches.
+        matching: list[tuple[CompiledEntry, dict[str, Thunk]]] = []
+        ctor_mismatches: list[tuple[tuple[Union[int, str], ...], str, str]] = []
+        stuck: list[_MatchStuck] = []
+        looked_at: set[Thunk] = set()
         for clause in clauses:
-            bindings_env: dict[str, Thunk] = {}
-            clause_deps: list[str] = []
-            clause_admissions: list[str] = []
+            bound: dict[str, Thunk] = {}
+            self._frames[-1].matching = clause.entry_id
             try:
-                for pos, pat in enumerate(clause.patterns):
-                    if isinstance(pat, VarPat):
-                        bindings_env[pat.name] = arg_thunks[pos]
-                    else:
-                        arg_val, arg_sid = forced_args[pos]
-                        if arg_sid is not None and arg_sid not in clause_deps:
-                            clause_deps.append(arg_sid)
-                        self._match_pattern(
-                            pat, arg_val, arg_sid, bindings_env, clause_deps, clause_admissions
-                        )
-                matching.append((clause, bindings_env, clause_deps, clause_admissions))
-            except _MatchFailure as mf:
-                if mf.ctor_mismatch is not None:
-                    ctor_mismatches.append(mf.ctor_mismatch)
+                for position, (pat, cell) in enumerate(zip(clause.patterns, arg_thunks)):
+                    self._match_pattern(pat, cell, bound, clause.entry_id, (position,), looked_at)
+                matching.append((clause, bound))
+            except _MatchFailure as failure:
+                if failure.ctor_mismatch is not None:
+                    ctor_mismatches.append((failure.at, *failure.ctor_mismatch))
+            except _MatchStuck as problem:
+                stuck.append(problem)
+            finally:
+                self._frames[-1].matching = ""
+        if stuck:
+            # Until these are known it is not known which entries fit. The one
+            # reported is the first in the call, whatever the order of the entries.
+            first = min(stuck, key=lambda s: (isinstance(s.halt, Waiting), s.at))
+            for problem in stuck:
+                if isinstance(problem.halt, Waiting):
+                    self.waited_for.add(problem.halt.place)
+            return self._halt(address, call_expr, first.halt)
+        matching = [
+            (clause, {
+                name: cell.seen_by_form() if cell in looked_at and not cell.is_text else cell
+                for name, cell in bound.items()
+            })
+            for clause, bound in matching
+        ]
 
         if not matching:
             if ctor_mismatches:
-                expected_ctors = " | ".join(dict.fromkeys(exp for exp, _ in ctor_mismatches))
-                actual_ctor = ctor_mismatches[0][1]
-                na = DomainInapplicable(
+                # Of the first argument that was of the wrong kind, whatever the order of the entries.
+                first_at = min(at for at, _, _ in ctor_mismatches)
+                there = sorted({(expected, got) for at, expected, got in ctor_mismatches if at == first_at})
+                expected_ctors = " | ".join(expected for expected, _ in there)
+                actual_ctor = there[0][1]
+                return self._halt(address, call_expr, DomainInapplicable(
                     headword=stem,
-                    args=tuple(
-                        display_term(forced_args[i][0]) if i in forced_args else arg_spellings[i]
-                        for i in range(len(arg_thunks))
-                    ),
+                    args=arg_spellings,
                     expected_ctor=expected_ctors,
                     actual_ctor=actual_ctor,
                     reason=f"{stem} requires {expected_ctors}, got {actual_ctor}",
-                )
-                dep_ids = tuple(
-                    dict.fromkeys(sid for _, sid in forced_args.values() if sid is not None)
-                )
-                adm_ids = tuple(
-                    dict.fromkeys(
-                        a
-                        for v, _ in forced_args.values()
-                        if isinstance(v, RecordValue)
-                        for a in v.all_admission_steps()
-                    )
-                )
-                return na, self._record_step(
-                    StepRecord(
-                        address=address,
-                        kind="halt",
-                        expression=call_expr,
-                        value_display=display_term(na),
-                        value_json=serialize_term(na),
-                        dependencies=dep_ids,
-                        admission_steps=adm_ids,
-                    )
-                )
-            od = OpenDemand(
-                residual=call_expr,
-                open_holes=(stem,),
-                reason="no_matching_clause",
-            )
-            return od, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=call_expr,
-                    value_display=display_term(od),
-                    value_json=serialize_term(od),
-                )
+                ))
+            return self._halt(
+                address, call_expr,
+                OpenDemand(residual=call_expr, open_holes=(stem,), reason="no_matching_clause"),
             )
 
+        return self._apply_entry(stem, clauses, matching, call_expr, address)
+
+    def _eval_spelled_call(self, node: Call, address: str) -> tuple[Term, str]:
+        """A call written with underscores. Its arguments are spellings: none is
+        opened to find what fits, and the same call at two places is two demands.
+        """
+        spelled = self.compiled.spelled
+        assert spelled is not None
+        call = node.spelling
+        clauses = self.compiled.entries_by_stem.get(node.stem, ())
+        fitting = spelled.fitting(call)
+        matching: list[tuple[CompiledEntry, dict[str, Thunk]]] = [
+            (clause, {}) for clause in clauses if clause.index in fitting
+        ]
+        if not matching:
+            return self._halt(
+                address, call,
+                OpenDemand(residual=call, open_holes=(node.stem,), reason="no_matching_clause"),
+            )
+        return self._apply_entry(node.stem, clauses, matching, call, address)
+
+    def _apply_entry(
+        self,
+        stem: str,
+        clauses: tuple[CompiledEntry, ...],
+        matching: list[tuple[CompiledEntry, dict[str, Thunk]]],
+        call_expr: str,
+        address: str,
+    ) -> tuple[Term, str]:
+        """Use one of the entries that fit, and evaluate its definition."""
         # Filter to maximally specific matching clauses: e.g. LitPat(0) shadows VarPat(n),
         # while equal-specificity law-house alternatives ([corner] vs [wall]) all survive to Pick.
-        if len(matching) > 1:
+        fitting = tuple(m[0] for m in matching)
+        if len(matching) > 1 and self.prefers_specific:
             maximal = [
                 m
                 for m in matching
@@ -821,14 +1088,16 @@ class VDMachine:
                 matching = maximal
 
         matching_entries = tuple(m[0] for m in matching)
+        self.demand = call_expr
         chosen_entry, pick_effect = self.handler.pick(
             address=address,
             stem=stem,
             all_clauses=clauses,
             matching_clauses=matching_entries,
         )
-        chosen_tuple = next(m for m in matching if m[0].index == chosen_entry.index)
-        _, chosen_env, chosen_deps, chosen_admissions = chosen_tuple
+        if chosen_entry is None:
+            return self._halt(address, call_expr, Waiting(address))
+        chosen_env = next(env for entry, env in matching if entry.index == chosen_entry.index)
 
         if len(matching_entries) > 1:
             choice_kind = "judged"
@@ -838,37 +1107,39 @@ class VDMachine:
             choice_kind = "only"
 
         if len(self._active_calls) >= self.max_call_depth:
-            cycle_od = OpenDemand(
-                residual=call_expr,
-                open_holes=(call_expr,),
-                reason="cycle",
-                cycle_path=(*self._active_calls[-8:], call_expr),
-            )
-            return cycle_od, self._record_step(
-                StepRecord(
-                    address=address,
-                    kind="halt",
-                    expression=call_expr,
-                    value_display=display_term(cycle_od),
-                    value_json=serialize_term(cycle_od),
-                )
+            raise TooDeep(
+                f"{call_expr!r} would be more than {self.max_call_depth} entries inside one another"
             )
 
-        body_addr = f"{address}/{chosen_entry.entry_id}"
+        spelled = self.compiled.spelled
+        if spelled is not None:
+            text = spelled.text(chosen_entry.index, call_expr)
+            body: IR = replace(spelled.read(text), entry_id=chosen_entry.entry_id, spelling=text)
+            actuals = binding_pairs = spelled.bindings(chosen_entry.index, call_expr)
+        else:
+            body = chosen_entry.ir_body
+            text = self._spell(body, chosen_env)
+            actuals = tuple((name, cell.label) for name, cell in chosen_env.items())
+            binding_pairs = ()
+
+        self.journal.append(("entry", address))
         self._active_calls.append(call_expr)
+        led_here = (*self.route, *self._frames[-1].opened, f"choice:{address}")
         try:
-            result_val, body_step = self._eval(chosen_entry.ir_body, chosen_env, body_addr)
+            with self._on_route(tuple(dict.fromkeys(led_here))):
+                result_val, body_step = self._eval(
+                    body, chosen_env, f"{address}/{chosen_entry.entry_id}"
+                )
         finally:
             self._active_calls.pop()
 
-        # Record bound parameter summaries (only values already forced — NEVER force unused params!).
-        binding_pairs: list[tuple[str, str]] = []
-        for pname, pthunk in chosen_env.items():
-            if pthunk.state == "forced" and pthunk.value is not None:
-                binding_pairs.append((pname, display_term(pthunk.value)))
-            else:
-                binding_pairs.append((pname, f"<unforced:{pthunk.label}>"))
-
+        self._pass(address, body_step)
+        # What each parameter stood for. Parameters nothing opened stay closed here too.
+        binding_pairs = binding_pairs or tuple(
+            (name, display_term(cell.value) if cell.state == "forced" and cell.value is not None
+             else f"<unforced:{cell.label}>")
+            for name, cell in chosen_env.items()
+        )
         eu = EntryUseRecord(
             index=chosen_entry.index,
             stem=stem,
@@ -879,38 +1150,57 @@ class VDMachine:
             all_clauses=tuple((c.index, c.label) for c in clauses),
             matching_candidates=tuple((c.index, c.label) for c in matching_entries),
             choice_kind=choice_kind,
-            bindings=tuple(binding_pairs),
+            bindings=binding_pairs,
+            actuals=actuals,
+            text=text,
+            less_specific=tuple(c.index for c in fitting if c not in matching_entries),
         )
-        all_deps = list(dict.fromkeys([*chosen_deps, body_step]))
         step = StepRecord(
             address=address,
             kind="call",
             expression=call_expr,
             value_display=display_term(result_val),
             value_json=serialize_term(result_val),
-            dependencies=tuple(all_deps),
+            dependencies=(body_step,),
             effect=pick_effect,
             entry_use=eu,
-            admission_steps=tuple(dict.fromkeys(chosen_admissions)),
         )
         return result_val, self._record_step(step)
 
     def _match_pattern(
-        self,
-        pat: Pattern,
-        val: Term,
-        val_step: Optional[str],
-        out_env: dict[str, Thunk],
-        out_deps: list[str],
-        out_admissions: list[str],
+        self, pat: Pattern, cell: Cell, bound: dict[str, Thunk], entry_id: str,
+        at: tuple[int, ...], looked_at: set[Thunk], origin: Optional[str] = None,
     ) -> None:
+        """Match one argument, opening it only if the pattern looks at it.
+
+        Raises ``_MatchFailure`` when its form rules the entry out and
+        ``_MatchStuck`` when its form is not known. ``at`` is where in the call
+        it stands and ``looked_at`` collects the cells opened. ``origin`` is
+        the step that gave a part which is not a cell of its own.
+        """
         if isinstance(pat, VarPat):
-            t = Thunk(label=pat.name, compute=lambda _v=val, _s=val_step: (_v, _s))
-            t.state = "forced"
-            t.value = val
-            t.origin_step = val_step
-            out_env[pat.name] = t
+            bound[pat.name] = (
+                cell if isinstance(cell, Thunk)
+                else Thunk.known(read_term(cell), cell, origin, self._on_open)
+            )
             return
+
+        if isinstance(cell, Thunk):
+            val, origin, _ = cell.force()
+            looked_at.add(cell)
+        else:
+            val = cell
+        if is_halt(val):
+            raise _MatchStuck(val, at)
+        if isinstance(val, (SymRef, SymOp)):
+            # No entry says what it is, so it neither fits nor fails to fit.
+            raise _MatchStuck(unknown_form(val), at)
+
+        if isinstance(val, RecordValue) and not isinstance(pat, RecordPat):
+            self._frames[-1].note(
+                RecoveryRecord(val.admission_step, "ruled-out", format_pattern(pat), entry_id)
+            )
+            raise _MatchFailure()
 
         if isinstance(pat, LitPat):
             if isinstance(val, Scalar) and type(val.value) is type(pat.value) and val.value == pat.value:
@@ -926,52 +1216,54 @@ class VDMachine:
 
         if isinstance(pat, ConsPat):
             if isinstance(val, TermList) and not val.is_empty:
-                self._match_pattern(pat.head, val.items[0], val_step, out_env, out_deps, out_admissions)
-                self._match_pattern(
-                    pat.tail, TermList(val.items[1:]), val_step, out_env, out_deps, out_admissions
-                )
+                head, tail = val.uncons()
+                self._match_pattern(pat.head, head, bound, entry_id, (*at, 0), looked_at, origin)
+                self._match_pattern(pat.tail, tail, bound, entry_id, (*at, 1), looked_at, origin)
                 return
             raise _MatchFailure()
 
         if isinstance(pat, TagPat):
             if isinstance(val, Tagged) and val.tag == pat.tag:
-                self._match_pattern(pat.inner, val.value, val_step, out_env, out_deps, out_admissions)
+                self._match_pattern(pat.inner, val.value, bound, entry_id, (*at, 0), looked_at, origin)
                 return
             raise _MatchFailure()
 
         if isinstance(pat, RecordPat):
             if not isinstance(val, RecordValue):
-                raise _MatchFailure(ctor_mismatch=(pat.ctor, type(val).__name__))
-            if not val.has_ctor(pat.ctor):
-                raise _MatchFailure(ctor_mismatch=(pat.ctor, val.ctor))
-            # Irreducibly record the record's admission steps in the call's dependencies!
-            for adm in val.all_admission_steps():
-                if adm not in out_admissions:
-                    out_admissions.append(adm)
-            if pat.bind_name:
-                t = Thunk(
-                    label=f"{val.ctor}({val.obj_id})",
-                    compute=lambda _v=val, _s=val.admission_step: (_v, _s),
+                raise _MatchFailure(ctor_mismatch=(pat.ctor, type(val).__name__), at=at)
+            told, asked = val.is_a(pat.ctor)
+            if not isinstance(told, bool):
+                raise _MatchStuck(told, at)
+            for obj in asked:
+                self._frames[-1].note(
+                    RecoveryRecord(obj.admission_step, "kind" if told else "ruled-out", pat.ctor, entry_id)
                 )
-                t.state = "forced"
-                t.value = val
-                t.origin_step = val.admission_step
-                out_env[pat.bind_name] = t
+            if not told:
+                raise _MatchFailure(ctor_mismatch=(pat.ctor, val.ctor), at=at)
+            if pat.bind_name:
+                bound[pat.bind_name] = Thunk.known(
+                    read_term(val), val, origin or val.admission_step, self._on_open
+                )
+            order = self.compiled.all_fields_of(pat.ctor)
             for fname, fpat in pat.field_pats:
-                found = val.lookup_field(fname)
-                if found is None:
-                    raise _MatchFailure(ctor_mismatch=(f"{pat.ctor}.{fname}", val.ctor))
-                fthunk, f_adms = found
-                for adm in f_adms:
-                    if adm not in out_admissions:
-                        out_admissions.append(adm)
-                if isinstance(fpat, VarPat):
-                    out_env[fpat.name] = fthunk
-                else:
-                    fval, fsid, _ = fthunk.force()
-                    if fsid is not None and fsid not in out_deps:
-                        out_deps.append(fsid)
-                    self._match_pattern(fpat, fval, fsid, out_env, out_deps, out_admissions)
+                if isinstance(fpat, VarPat) and fname not in val.fields and fname in val.base_fields:
+                    # Naming a slot of the more general object does not open that object.
+                    bound[fpat.name] = self._named_slot(val, fname)
+                    continue
+                # By its name too: slots of two kinds can have the same number.
+                slot_at = (*at, order.index(fname) if fname in order else len(order), fname)
+                cell_of, asked = self._look_up(val, fname)
+                try:
+                    if cell_of is None:
+                        self._note_no_slot(asked, fname)
+                        raise _MatchFailure(ctor_mismatch=(f"{pat.ctor}.{fname}", val.ctor), at=slot_at)
+                    self._match_pattern(fpat, cell_of, bound, entry_id, slot_at, looked_at)
+                except _MatchFailure:
+                    for obj in asked:
+                        self._frames[-1].note(
+                            RecoveryRecord(obj.admission_step, "ruled-out", format_pattern(pat), entry_id)
+                        )
+                    raise
             return
 
         raise TypeError(f"Unknown pattern: {pat!r}")
@@ -1021,34 +1313,62 @@ class VDMachine:
         b_ge_a = all(self._pattern_at_least_as_specific(pb, pa) for pa, pb in zip(a.patterns, b.patterns))
         return not b_ge_a
 
+    def _named_slot(self, obj: RecordValue, slot: str) -> Thunk:
+        """A slot of the more general object, as a pattern names it: that object stays closed."""
+        def read() -> tuple[Term, Optional[str]]:
+            cell, _ = obj.lookup_field(slot)
+            assert cell is not None
+            value, origin, _ = cell.force()
+            return value, origin
+
+        def on_open(cell: Thunk) -> None:
+            # Whoever opens it recovers the slot, whether or not it was open already.
+            self._on_open(cell)
+            read()
+
+        return Thunk(f"{obj.called}.{slot}", self._closed(read), on_open=on_open)
+
     def _eval_residue(
         self,
         node: Residue,
         env: Mapping[str, Thunk],
         address: str,
     ) -> tuple[Term, str]:
-        hole_cache: dict[int, tuple[Term, str]] = {}
-        hole_deps: list[str] = []
-        hole_admissions: list[str] = []
+        opened: dict[int, Term] = {}
+        # With underscores a definition of this wording is prose like any other.
+        conditional = (
+            node.template == CONDITIONAL and len(node.holes) == 3 and self.compiled.spelled is None
+        )
+        passes_on = node.template == "□" and len(node.holes) == 1
+        # The automatic readers take a whole value into a wording. A wording that
+        # is only a headword, and the sides of a conditional, just pass it on.
+        reads_whole = getattr(self.handler, "reads_whole_values", True)
 
-        def make_hole_fn(idx: int, hole_ir: IR) -> Callable[[], Term]:
-            def force_hole() -> Term:
-                if idx in hole_cache:
-                    return hole_cache[idx][0]
-                val, step_id = self._eval(hole_ir, env, f"{address}/h{idx}")
-                hole_cache[idx] = (val, step_id)
-                if step_id not in hole_deps:
-                    hole_deps.append(step_id)
-                if isinstance(val, RecordValue):
-                    for adm in val.all_admission_steps():
-                        if adm not in hole_admissions:
-                            hole_admissions.append(adm)
-                return val
+        def hole(idx: int, hole_ir: IR) -> Hole:
+            def open_hole(instead: Optional[IR] = None, because: tuple[str, ...] = ()) -> Term:
+                if idx not in opened:
+                    # The side of a conditional is there because of its condition.
+                    led = (holes[0].step,) if conditional and idx > 0 and holes[0].step else ()
+                    with self._on_route(tuple(dict.fromkeys((*self.route, *led, *because)))):
+                        val, step_id = self._eval(instead or hole_ir, env, f"{address}/h{idx}")
+                    self._frames[-1].opened.append(step_id)
+                    this.step = step_id
+                    if reads_whole and not passes_on and not (conditional and idx > 0):
+                        val = whole(val)
+                    opened[idx] = val
+                return opened[idx]
 
-            return force_hole
+            cell = env[hole_ir.name] if isinstance(hole_ir, Var) else None
+            this = Hole(self._spell(hole_ir, env), hole_ir, cell, open_hole)
+            return this
 
-        hole_fns = [make_hole_fn(i, h) for i, h in enumerate(node.holes)]
-        hole_spellings = [h.spelling or f"h{i}" for i, h in enumerate(node.holes)]
+        holes = [hole(i, h) for i, h in enumerate(node.holes)]
+
+        def admissions() -> tuple[str, ...]:
+            return tuple(dict.fromkeys(
+                place for val in opened.values() if isinstance(val, RecordValue)
+                for place in val.all_admission_steps()
+            ))
 
         # Declarative [entail] entry: force holes, gather upstream entries & WHNF admissions,
         # and emit a first-class EntailedConsequence without external I/O.
@@ -1059,21 +1379,19 @@ class VDMachine:
             filled: dict[int, str] = {}
             upstream_entries: list[str] = []
             upstream_witness: list[str] = []
-            for idx, fn in enumerate(hole_fns):
-                val = fn()
+            for idx, open_hole in enumerate(holes):
+                val = open_hole()
                 if is_halt(val):
-                    stim = render_template(node.template, filled)
                     step = StepRecord(
                         address=address,
                         kind="halt",
                         expression=node.spelling or node.template,
                         value_display=display_term(val),
                         value_json=serialize_term(val),
-                        dependencies=tuple(hole_deps),
-                        stimulus=stim,
+                        stimulus=render_template(node.template, filled),
                         template=node.template,
                         forced_holes=tuple(range(idx + 1)),
-                        admission_steps=tuple(hole_admissions),
+                        admission_steps=admissions(),
                     )
                     return val, self._record_step(step)
                 if isinstance(val, EntailedConsequence):
@@ -1081,6 +1399,7 @@ class VDMachine:
                     upstream_entries.extend(val.via_entries)
                     upstream_witness.extend(val.witness_steps)
                 elif isinstance(val, RecordValue):
+                    self.note_shown(val)
                     filled[idx] = val.obj_id
                 elif isinstance(val, Atom):
                     filled[idx] = val.name
@@ -1088,12 +1407,10 @@ class VDMachine:
                     filled[idx] = display_term(val)
 
             prop = render_template(node.template, filled)
-            via_entries = tuple(dict.fromkeys([e for e in (node.entry_id, *upstream_entries) if e]))
-            witness_steps = tuple(dict.fromkeys([address, *hole_admissions, *upstream_witness]))
             ent = EntailedConsequence(
                 proposition=prop,
-                witness_steps=witness_steps,
-                via_entries=via_entries,
+                witness_steps=tuple(dict.fromkeys([address, *admissions(), *upstream_witness])),
+                via_entries=tuple(dict.fromkeys(e for e in (node.entry_id, *upstream_entries) if e)),
             )
             step = StepRecord(
                 address=address,
@@ -1101,23 +1418,27 @@ class VDMachine:
                 expression=node.spelling or node.template,
                 value_display=display_term(ent),
                 value_json=serialize_term(ent),
-                dependencies=tuple(hole_deps),
                 effect=EffectTag(kind="pure", detail="entailment"),
                 stimulus=prop,
                 template=node.template,
-                forced_holes=tuple(range(len(hole_fns))),
-                admission_steps=tuple(hole_admissions),
+                forced_holes=tuple(range(len(holes))),
+                admission_steps=admissions(),
             )
             return ent, self._record_step(step)
 
         outcome = self.handler.reduce(
             address=address,
             template=node.template,
-            hole_thunks=hole_fns,
-            hole_spellings=hole_spellings,
+            hole_thunks=holes,
+            hole_spellings=[h.spelling or f"h{i}" for i, h in enumerate(node.holes)],
             is_wall=node.is_wall,
             entry_id=node.entry_id,
         )
+
+        if not passes_on:
+            for idx, val in opened.items():
+                if not (conditional and idx > 0):
+                    self.note_shown(val)
 
         if node.is_wall:
             step_kind = "wall"
@@ -1132,14 +1453,13 @@ class VDMachine:
             expression=node.spelling or node.template,
             value_display=display_term(outcome.value),
             value_json=serialize_term(outcome.value),
-            dependencies=tuple(hole_deps),
             effect=outcome.effect,
             stimulus=outcome.stimulus,
             reply=outcome.reply_text,
             template=node.template,
             forced_holes=outcome.forced_holes,
             branch_chosen=outcome.branch_chosen,
-            admission_steps=tuple(hole_admissions),
+            admission_steps=admissions(),
         )
         return outcome.value, self._record_step(step)
 

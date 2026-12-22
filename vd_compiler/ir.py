@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
-from typing import Literal, Optional, Sequence, Union
+from typing import Literal, Optional, Sequence, Union, Protocol
 
 from .syntax import (
     DictionaryLog,
@@ -33,7 +33,7 @@ from .syntax import (
     parse_dictionary,
     parse_expr,
 )
-from .terms import Atom, Scalar, Term
+from .terms import BOX, Atom, Scalar, Term
 
 
 # ---------------------------------------------------------------------------
@@ -143,6 +143,22 @@ class CompiledEntry:
         return f"E{self.index}"
 
 
+class SpelledEntries(Protocol):
+    """How a dictionary written with underscores answers a call.
+
+    Its arguments are spellings, not expressions, so nothing is opened to find
+    which entries fit, and the definition is read after they are put in.
+    """
+
+    def fitting(self, call: str) -> tuple[int, ...]: ...
+
+    def bindings(self, index: int, call: str) -> tuple[tuple[str, str], ...]: ...
+
+    def text(self, index: int, call: str) -> str: ...
+
+    def read(self, text: str) -> "Residue": ...
+
+
 @dataclass(frozen=True)
 class CompiledDictionary:
     dictionary_id: str
@@ -153,6 +169,8 @@ class CompiledDictionary:
     records: dict[str, RecordDecl]
     entries_by_stem: dict[str, tuple[CompiledEntry, ...]]
     entries_by_index: dict[int, CompiledEntry]
+    # Set for a dictionary whose calls are answered by their spelling alone.
+    spelled: Optional["SpelledEntries"] = None
 
     def record_chain(self, ctor: str) -> tuple[RecordDecl, ...]:
         """Return [base, ..., ctor] for a layered record hierarchy."""
@@ -193,7 +211,9 @@ _BINOP_TEMPLATES: dict[str, str] = {
     "or": "□ or □",
 }
 
-_DELIM_CHARS = set(" \t\r\n.,;:!?()[]{}|/'\"`+-*=<>\u25a1")
+# As in the shared core's tokeniser, a hyphen joins: ``real-time`` does not name
+# ``time``. A dash or a minus sign does not.
+_DELIM_CHARS = set(" \t\r\n.,;:!?()[]{}|/'\"`+*=<>\u2013\u2014\u2212\u25a1")
 
 
 def _is_start_boundary(text: str, index: int) -> bool:
@@ -405,7 +425,7 @@ def _lower_wording(
             end_bt = wording.find("`", i + 1)
             if end_bt == -1:
                 raise ValueError(f"Unterminated backtick escape in {entry_id}: {wording!r}")
-            out_chunks.append(wording[i + 1 : end_bt])
+            out_chunks.append(wording[i + 1 : end_bt].replace("□", BOX))
             i = end_bt + 1
             continue
 
@@ -462,7 +482,7 @@ def _lower_wording(
                         matched = True
                         break
         if not matched:
-            out_chunks.append(wording[i])
+            out_chunks.append(BOX if wording[i] == "□" else wording[i])
             i += 1
 
     return Residue(
@@ -544,3 +564,9 @@ def compile_query(compiled: CompiledDictionary, query_text: str) -> IR:
     arities = {stem: entries[0].arity for stem, entries in compiled.entries_by_stem.items()}
     expr = parse_expr(cleaned)
     return _lower_expr(expr, frozenset(), arities, compiled.records, entry_id="query")
+
+
+def lower_text(compiled: CompiledDictionary, text: str) -> Residue:
+    """Text as a wording of no entry: its headwords become holes, the rest stays."""
+    arities = {stem: entries[0].arity for stem, entries in compiled.entries_by_stem.items()}
+    return _lower_wording(text, frozenset(), arities, compiled.records, "", False)

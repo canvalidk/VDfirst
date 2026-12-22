@@ -274,22 +274,22 @@ def test_haskell_record_whnf_admission_irreducible_and_sibling_fields_stay_lazy(
     assert res.answers == (Scalar(5),)
 
     q0 = res.record.questions[0]
-    # 1. MaterialObject(A) and its layered base PointParticle(A) are irreducibly in forced_constructors!
+    # 1. MaterialObject(A) is irreducibly in forced_constructors. Its layered base
+    #    PointParticle(A) stays closed: inertial-mass is a slot of MaterialObject.
     ctor_pairs = [(ctor, oid) for _, ctor, oid in q0.forced_constructors]
-    assert ("MaterialObject", "A") in ctor_pairs
-    assert ("PointParticle", "A") in ctor_pairs
+    assert ctor_pairs == [("MaterialObject", "A")]
+    place = q0.forced_constructors[0][0]
 
     # 2. Every forced constructor address lies inside the causal provenance cone of root_step!
     for step_addr, _, _ in q0.forced_constructors:
         assert step_addr in q0.provenance_steps
 
     # 3. Sibling fields (net-force, inertial-acceleration, velocity, position) were NEVER forced!
-    assert "A.net-force" not in res.record.steps
-    assert "A.inertial-acceleration" not in res.record.steps
-    assert "A.velocity" not in res.record.steps
-    assert "A.position" not in res.record.steps
-    # Only A.inertial-mass was forced!
-    assert "A.inertial-mass" in res.record.steps
+    # A slot's place is under the place of its object.
+    assert f"{place}.net-force" not in res.record.steps
+    assert not any("PointParticle" in address for address in res.record.steps)
+    # Only A's inertial-mass was forced!
+    assert f"{place}.inertial-mass" in res.record.steps
 
     # 4. Offline explain() surfaces the forced WHNF object admission
     text = explain(res.record)

@@ -26,6 +26,11 @@ as the implementation/test surface.
 - `demand.py` - demand graph and trace state over immutable `Definiens`
   objects.
 - `prediction_set.py` - immutable claim projection and current response support.
+- `object_trace.py` - a trace run by the `vd_compiler` evaluator: acts, corrections,
+  opened objects. `object_trace_demo.py` works the springs with real objects.
+- `vd_compiler/` - the evaluator (prototype 2): `terms.py` cells and values,
+  `vm.py` evaluation by need, `ir.py` compiled entries, `theory.py` a dictionary
+  and the kinds of object apart.
 - `correction_demo.py` - parameterized mistake/reopen/correction walkthrough.
 - `workbench.py` - bounded JSON trace records, commands, snapshots and exact replay.
 - `workbench_server.py` - stateless loopback-only website bridge.
@@ -131,7 +136,16 @@ as the implementation/test surface.
   never "a person"; do not add a default. Schema 7 adds `by` to candidates
   and issued results, and the hypothesis-set view shows it beside each member.
   Prototype: see `specs/2026-12-22-who-answered-each-step.md`.
-- Expected test result: 665 passing tests, run with
+- `ObjectTrace` runs a trace on the `vd_compiler` evaluator, which is weak head
+  normal form by need. Kinds of object are declared apart from the dictionary
+  (`Theory(name, dictionary, kinds)`). An opened object is recorded with what was
+  recovered from it (schema 8) and is never a member of the hypothesis set. The
+  evaluator opens arguments when a match needs them; it never calculates, never
+  answers a condition and never picks among entries that fit. Input against
+  worked out is unsettled: do not build it in. The older `Trace` is unchanged and
+  still behind the REPL and the website bridge. Prototype: see
+  `specs/2026-12-22-objects-by-need.md`, whose section 10 lists what it leaves open.
+- Expected test result: 972 passing tests and 1 skipped, run with
   `--ignore=vd_compiler_lab` (that folder has its own requirements).
 - Next likely work: Design 2.1 interaction integration, richer trace
   presentation such as `tree` or `show <headword>`, and any automated

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from .terms import Term, display_term, serialize_term
 
@@ -42,8 +42,40 @@ class EffectTag:
 
 
 @dataclass(frozen=True)
+class RecoveryRecord:
+    """What one step got from an object it had to open.
+
+    ``object`` is the place where the object was opened. ``what`` is one of:
+
+    - ``kind``: it is of kind ``detail``, which entry ``entry`` asks for;
+    - ``ruled-out``: it is not of the form ``detail``, so ``entry`` was ruled out;
+    - ``not-kind``: it is not of kind ``detail``, and an object was to be made over one;
+    - ``slot``: the value of its slot ``detail``;
+    - ``no-slot``: it has no slot ``detail``;
+    - ``base``: the object of a more general kind it is made over, ``detail``;
+    - ``name``: its name;
+    - ``shown``: its kind and name were shown in a wording.
+
+    ``entry`` is the entry being matched, when it was recovered for that.
+    """
+
+    object: str
+    what: str
+    detail: str = ""
+    entry: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in asdict(self).items() if v or k in ("object", "what")}
+
+
+@dataclass(frozen=True)
 class EntryUseRecord:
-    """Frozen evidence for one Pick / entry application."""
+    """Frozen evidence for one Pick / entry application.
+
+    ``actuals`` and ``text`` are the parameters' arguments and the definition as
+    they read before anything is opened, so they never depend on what was.
+    ``less_specific`` are entries that fit but gave way to a more specific one.
+    """
 
     index: int
     stem: str
@@ -55,6 +87,9 @@ class EntryUseRecord:
     matching_candidates: tuple[tuple[int, str], ...]
     choice_kind: str  # "only" | "forced" | "judged"
     bindings: tuple[tuple[str, str], ...] = ()
+    actuals: tuple[tuple[str, str], ...] = ()
+    text: str = ""
+    less_specific: tuple[int, ...] = ()
 
     @property
     def entry_id(self) -> str:
@@ -73,6 +108,9 @@ class EntryUseRecord:
             "matching_candidates": [list(c) for c in self.matching_candidates],
             "choice_kind": self.choice_kind,
             "bindings": [list(b) for b in self.bindings],
+            "actuals": [list(a) for a in self.actuals],
+            "text": self.text,
+            "less_specific": list(self.less_specific),
         }
 
 
@@ -98,6 +136,7 @@ class StepRecord:
     obj_id: Optional[str] = None
     allocated_fields: tuple[str, ...] = ()
     admission_steps: tuple[str, ...] = ()
+    recovered: tuple[RecoveryRecord, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -131,6 +170,8 @@ class StepRecord:
             out["allocated_fields"] = list(self.allocated_fields)
         if self.admission_steps:
             out["admission_steps"] = list(self.admission_steps)
+        if self.recovered:
+            out["recovered"] = [r.to_dict() for r in self.recovered]
         return out
 
 
@@ -179,21 +220,21 @@ class DerivationRecord:
         """Return all causal ancestor step addresses reachable from ``step_address``."""
         visited: set[str] = set()
         order: list[str] = []
-
-        def dfs(addr: str) -> None:
+        stack = [(step_address, False)]
+        while stack:
+            addr, done = stack.pop()
+            if done:
+                order.append(addr)
+                continue
             if addr in visited or addr not in self.steps:
-                return
+                continue
             visited.add(addr)
             step = self.steps[addr]
-            for dep in step.dependencies:
-                dfs(dep)
-            for adm in step.admission_steps:
-                dfs(adm)
+            before = [*step.dependencies, *step.admission_steps]
             if step.target_step is not None:
-                dfs(step.target_step)
-            order.append(addr)
-
-        dfs(step_address)
+                before.append(step.target_step)
+            stack.append((addr, True))
+            stack += [(item, False) for item in reversed(before)]
         return tuple(order)
 
     def forced_constructors_for(self, step_address: str) -> tuple[tuple[str, str, str], ...]:
@@ -239,7 +280,14 @@ def explain(record: DerivationRecord, *, why: Optional[str] = None) -> str:
     for title, root_addr, answer_display in targets:
         lines = [f"{title} = {answer_display}  [according to {record.dictionary_id}]"]
         seen: set[str] = set()
-        _render_step(record, root_addr, depth=1, lines=lines, seen=seen)
+        # Each step says which to show inside it next, so a deep one needs no deep calls.
+        inside = [_render_step(record, root_addr, depth=1, lines=lines, seen=seen)]
+        while inside:
+            step_id = next(inside[-1], None)
+            if step_id is None:
+                inside.pop()
+            else:
+                inside.append(_render_step(record, step_id, depth=len(inside) + 1, lines=lines, seen=seen))
         ctors = record.forced_constructors_for(root_addr)
         if ctors:
             admitted = ", ".join(f"{c}({o})" for _, c, o in ctors)
@@ -255,7 +303,8 @@ def _render_step(
     depth: int,
     lines: list[str],
     seen: set[str],
-) -> None:
+) -> Iterator[str]:
+    """Say how a step went, and yield each step to show inside it."""
     if addr in seen or addr not in record.steps:
         return
     seen.add(addr)
@@ -264,7 +313,7 @@ def _render_step(
 
     if step.kind == "link" and step.target_step is not None:
         lines.append(f"{indent}Shared {step.expression} -> {step.target_step} (= {step.value_display}).")
-        _render_step(record, step.target_step, depth=depth + 1, lines=lines, seen=seen)
+        yield step.target_step
         return
 
     if step.kind == "construct":
@@ -274,7 +323,7 @@ def _render_step(
             f"(lazy slots allocated: {slots})."
         )
         for dep in step.dependencies:
-            _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+            yield dep
         return
 
     if step.kind == "field":
@@ -283,10 +332,10 @@ def _render_step(
             f"(forced admission: {', '.join(step.admission_steps) or 'none'})."
         )
         for adm in step.admission_steps:
-            _render_step(record, adm, depth=depth + 1, lines=lines, seen=seen)
+            yield adm
         for dep in step.dependencies:
             if dep not in step.admission_steps:
-                _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+                yield dep
         return
 
     if step.kind == "call" and step.entry_use is not None:
@@ -306,10 +355,10 @@ def _render_step(
             f"{eu.entry_line}{choice_note}."
         )
         for adm in step.admission_steps:
-            _render_step(record, adm, depth=depth + 1, lines=lines, seen=seen)
+            yield adm
         for dep in step.dependencies:
             if dep not in step.admission_steps:
-                _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+                yield dep
         return
 
     if step.kind == "wall":
@@ -319,12 +368,12 @@ def _render_step(
             f'{indent}Wall [{tag}{sheets}]: “{step.stimulus}” -> “{step.value_display}”.'
         )
         for dep in step.dependencies:
-            _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+            yield dep
         return
 
     if step.kind == "branch":
         for dep in step.dependencies:
-            _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+            yield dep
         lines.append(
             f'{indent}Branch choice on “{step.stimulus}”: took {step.branch_chosen} -> {step.value_display}.'
         )
@@ -332,7 +381,7 @@ def _render_step(
 
     if step.kind == "residue":
         for dep in step.dependencies:
-            _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+            yield dep
         tag = step.effect.kind
         lines.append(
             f'{indent}Reader [{tag}] took “{step.stimulus}” to mean “{step.value_display}”.'
@@ -342,11 +391,11 @@ def _render_step(
     if step.kind == "halt":
         lines.append(f"{indent}Halted on {step.expression}: {step.value_display}.")
         for dep in step.dependencies:
-            _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+            yield dep
         return
 
     if step.kind == "literal":
         return
 
     for dep in step.dependencies:
-        _render_step(record, dep, depth=depth + 1, lines=lines, seen=seen)
+        yield dep

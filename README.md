@@ -118,6 +118,40 @@ with trace.answered_by(Responder("tool", "calculator")):
 In the REPL, `set by person Can` marks the steps that follow. Unmarked steps say
 "not recorded". See [the spec](specs/2026-12-22-who-answered-each-step.md).
 
+## Objects
+
+A theory can have kinds of object, declared apart from its dictionary:
+
+```python
+from object_trace import ObjectTrace
+from vd_compiler.theory import Theory
+
+theory = Theory(
+    "example",
+    dictionary="""
+        block = new MaterialObject('A')
+        mass(MaterialObject(p)) := the mass of p
+    """,
+    kinds="record MaterialObject(p): mass",
+)
+trace = ObjectTrace(theory, "mass(block)")
+trace.open()                      # {the mass of {MaterialObject(A)}}
+trace.answer("block/E1.mass/E2", "2 kg")   # trace.places() lists the places
+trace.issue()
+trace.prediction_set().objects    # MaterialObject(A), and what was recovered from it
+```
+
+An object stays closed until something is recovered from it: its kind, a slot,
+its name. The record says which objects a run opened and why, and the hypothesis
+set lists them apart from its members. Opening an object is not a claim that can
+be wrong. The person answering chooses entries, answers wordings and conditions,
+and can set an earlier act aside together with all that rested on it.
+
+`python object_trace_demo.py` works the two hanging springs this way. Dictionaries
+written with underscores run unchanged through `Theory.from_instance`. The REPL and
+the website still use the earlier trace. See
+[the spec](specs/2026-12-22-objects-by-need.md).
+
 ## Website workbench and saved records
 
 In this checkout, start the local bridge:
@@ -162,4 +196,4 @@ from `workbench.py`. See [the versioned record contract](specs/2026-10-24-trace-
 python -m pytest -q
 ```
 
-Expected baseline: 665 passing tests (with `--ignore=vd_compiler_lab`).
+Expected baseline: 972 passing tests, 1 skipped (with `--ignore=vd_compiler_lab`).
