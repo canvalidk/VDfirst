@@ -464,7 +464,7 @@ def test_bridge_frames_say_which_positions_show_braces():
     record = apply_command(record, {"operation": "flatten", "frame_id": "F/0", "position": 0})
     assert frame(record, "F/0")["render"] == "{mass} times acceleration"
     assert [hole["braced"] for hole in frame(record, "F/0")["holes"]] == [True, False]
-    assert record["snapshots"][-1]["prediction_set"]["schema_version"] == 6
+    assert record["snapshots"][-1]["prediction_set"]["schema_version"] == 7
 
 
 def test_bridge_takes_braces_out_as_one_recorded_command():

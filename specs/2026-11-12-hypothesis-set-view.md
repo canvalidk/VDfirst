@@ -74,6 +74,7 @@ Prototype choices, to be thought about later. None is settled.
 5. **Used, not needed.** The set is an upper bound. In the member-list scene the system total would not need the spring between the blocks, and this view cannot say so.
 6. **The view lives outside the record.** The website would have to call it or have it added to snapshots.
 7. **A supplied value is sorted by the steps that recorded it** (added 22 December 2026, when this view was merged with `2026-11-15-braces-and-replacement-at-expansion.md`). A value now goes in through a definition: the entry is applied (theory side), each headword still in its text is left unexpanded (a `reading`), and the text is replaced (a `substitution`). So `supplied {mass} of cart` gives a member for reading `mass` as text and one for `2 kg`. Only a supplied call, such as the list of members, is still a `commitment`. The view reports all of it and folds nothing.
+8. **Each part says who answered it** (22 December 2026, `2026-12-22-who-answered-each-step.md`). Where this spec says "a person", read whoever or whatever answered the step.
 
 ## 10. Open Questions
 

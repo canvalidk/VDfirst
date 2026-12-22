@@ -44,3 +44,5 @@ current code are the implementation contract.
 - `2026-11-15-braces-and-replacement-at-expansion.md` - braces round every
   headword that has been dealt with; a value replaces a definition's text and
   is never typed at a headword; what a website client must handle.
+- `2026-12-22-who-answered-each-step.md` - every step can say whether a person,
+  an AI or a named tool answered it; the hypothesis set shows it.

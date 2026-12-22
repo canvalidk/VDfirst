@@ -124,7 +124,15 @@ as the implementation/test surface.
   the organizing layer: for one issued result it sorts the steps it rested on
   into the prediction, the theory side and the members. It reads the record
   and changes nothing. See `specs/2026-11-12-hypothesis-set-view.md`.
-- Expected test result: 643 passing tests.
+- Every step can say who answered it: a person, an AI or a named tool
+  (`demand.Responder`; `Trace.start(..., by=)`, `with trace.answered_by(...)`,
+  `by` on bridge commands, `set by` in the REPL). The engine still calculates
+  nothing and treats every answerer alike. Unmarked means "not recorded",
+  never "a person"; do not add a default. Schema 7 adds `by` to candidates
+  and issued results, and the hypothesis-set view shows it beside each member.
+  Prototype: see `specs/2026-12-22-who-answered-each-step.md`.
+- Expected test result: 665 passing tests, run with
+  `--ignore=vd_compiler_lab` (that folder has its own requirements).
 - Next likely work: Design 2.1 interaction integration, richer trace
   presentation such as `tree` or `show <headword>`, and any automated
   compression-on-resolve UX if it is still wanted.

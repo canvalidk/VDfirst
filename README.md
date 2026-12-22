@@ -99,9 +99,24 @@ dispatch is forced by form; inputs and arithmetic responses are scripted. See
 [the spec](specs/2026-11-12-structured-arguments.md).
 
 `--hypotheses` prints the hypothesis set of the issued result: the prediction,
-the theory side, and one member for each thing a person contributed. It is a
-view over the record and removes nothing from it. See
-[the view's spec](specs/2026-11-12-hypothesis-set-view.md).
+the theory side, and one member for each step that somebody or something
+outside the dictionary answered. It is a view over the record and removes
+nothing from it. See [the view's spec](specs/2026-11-12-hypothesis-set-view.md).
+
+## Who answered
+
+The engine calculates nothing: a person, an AI or a tool answers each step, and
+the record can say which. A calculator's step is in the hypothesis set like any
+other, marked as the calculator's.
+
+```python
+trace = Trace.start(sim, "force_cart_0", by=Responder("person"))
+with trace.answered_by(Responder("tool", "calculator")):
+    trace.reduce_node(node, "10 N", "product")
+```
+
+In the REPL, `set by person Can` marks the steps that follow. Unmarked steps say
+"not recorded". See [the spec](specs/2026-12-22-who-answered-each-step.md).
 
 ## Website workbench and saved records
 
@@ -147,4 +162,4 @@ from `workbench.py`. See [the versioned record contract](specs/2026-10-24-trace-
 python -m pytest -q
 ```
 
-Expected baseline: 643 passing tests.
+Expected baseline: 665 passing tests (with `--ignore=vd_compiler_lab`).

@@ -144,9 +144,10 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if type(value) is not dict:
                 raise RecordError('request body must be an object')
             if self.path.endswith('/start'):
-                if not {'dictionary', 'demand'} <= value.keys() or set(value) - {'dictionary', 'demand', 'context'}:
-                    raise RecordError('start requires dictionary, demand and optional context')
-                record = start_record(value['dictionary'], value['demand'], value.get('context', ''))
+                if not {'dictionary', 'demand'} <= value.keys() or set(value) - {'dictionary', 'demand', 'context', 'by'}:
+                    raise RecordError('start requires dictionary, demand and optional context and by')
+                record = start_record(value['dictionary'], value['demand'], value.get('context', ''),
+                                      value.get('by'))
             elif self.path.endswith('/command'):
                 if set(value) != {'record', 'command'}:
                     raise RecordError('command requires record and command')

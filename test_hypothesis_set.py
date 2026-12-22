@@ -137,7 +137,7 @@ def test_a_choice_a_person_made_and_a_headword_left_as_text_are_members():
         "Reading 'gravity' as plain text, with no entry applied, loses what the result needs."
     )
     text = view.render()
-    assert "chosen by a person" in text and "Members: reading (1)" in text
+    assert "chosen among several that fit" in text and "Members: reading (1)" in text
 
 
 def test_no_issued_result_no_set_and_gaps_are_reported():

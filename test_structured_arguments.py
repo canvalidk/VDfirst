@@ -377,5 +377,5 @@ def test_the_bridge_offers_only_the_definitions_whose_form_fits():
     claim = record["snapshots"][-1]["prediction_set"]["predictions"][-1]
     assert claim["evidence"]["entry"]["clauses"] == [[2, "contribution_p_[]"], [3, "contribution_p_[m|rest]"]]
     assert claim["evidence"]["entry"]["candidates"] == [3]
-    assert record["snapshots"][-1]["prediction_set"]["schema_version"] == 6
+    assert record["snapshots"][-1]["prediction_set"]["schema_version"] == 7
     assert validate_record(json.loads(json.dumps(record))) == record

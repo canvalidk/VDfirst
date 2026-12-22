@@ -542,5 +542,5 @@ def test_issuing_freezes_what_each_result_rested_on():
     # The first issue is not rewritten by the redo, and an issue is not itself a candidate.
     assert when_issued["issued"] == [first]
     assert all(item["operation"] != "issue" for item in final["predictions"])
-    assert final["schema_version"] == 6
+    assert final["schema_version"] == 7
     assert validate_record(record) == record

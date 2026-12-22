@@ -12,7 +12,9 @@ from demand import (
     ExpandResolution,
     InjectProvenance,
     InjectResolution,
+    RESPONDER_KINDS,
     RecallResolution,
+    Responder,
     Trace,
     split_response,
 )
@@ -54,6 +56,8 @@ class REPL:
         self.reduce_policy = "on_settle"
         self.replace_policy = "on_expand"
         self.cleanup_policy = "on_settled_only"
+        # Who is answering. Not assumed: steps say "not recorded" until set.
+        self.responder: Responder | None = None
         self.dispatch = {
             "all_headwords": self.cmd_headwords,
             "brace": self.cmd_brace,
@@ -136,6 +140,10 @@ class REPL:
             (
                 "recall <headword>",
                 "show a dictionary entry (or fill a hole in trace)",
+            ),
+            (
+                "set by <kind> [name]",
+                "say who is answering: person|ai|tool, or off",
             ),
             (
                 "set cleanup <policy>",
@@ -237,7 +245,7 @@ class REPL:
             self.print_fn("usage: trace <text>")
             return
 
-        self.trace = Trace.start(self.sim, text)
+        self.trace = Trace.start(self.sim, text, by=self.responder)
         self.prediction_classifications.clear()
         self.print_fn("trace started.")
         self.cmd_state("")
@@ -268,6 +276,7 @@ class REPL:
                 f"{claim.id} [{claim.classification.category}] "
                 f"{claim.kind} at {path}: {claim.statement} "
                 f"[{self._prediction_relevance(result, claim.id)}]"
+                + (f" [by {claim.by.label()}]" if claim.by is not None else "")
             )
         if not result.predictions:
             self.print_fn("no recorded prediction candidates")
@@ -673,10 +682,13 @@ class REPL:
         )
 
     def cmd_set(self, rest: str) -> None:
-        """Set a REPL policy: reduce offers or cleanup offers."""
+        """Set a REPL policy, or who is answering."""
         name, _, value = rest.strip().partition(" ")
         name = name.lower()
         policy = value.strip().lower()
+        if name == "by":
+            self._set_responder(value)
+            return
         if name == "reduce":
             if policy in ("on_settle", "off"):
                 self.reduce_policy = policy
@@ -705,7 +717,27 @@ class REPL:
                 "<on_settled_only|on_every_resolution|off>"
             )
             return
-        self.print_fn("usage: set <reduce|replace|cleanup> <policy>")
+        self.print_fn("usage: set <by|reduce|replace|cleanup> <policy>")
+
+    def _set_responder(self, value: str) -> None:
+        """Say who answers the steps that follow, in this trace and later ones."""
+        kind, _, name = value.strip().partition(" ")
+        kind = kind.lower()
+        if kind == "off":
+            self.responder = None
+        else:
+            if kind not in RESPONDER_KINDS:
+                self.print_fn(f"usage: set by <{'|'.join(RESPONDER_KINDS)}> [name], or set by off")
+                return
+            try:
+                self.responder = Responder(kind, name.strip())
+            except ValueError as exc:
+                self.print_fn(str(exc))
+                return
+        if self.trace is not None:
+            self.trace.responder = self.responder
+        label = "not recorded" if self.responder is None else self.responder.label()
+        self.print_fn(f"answering: {label}.")
 
     def cmd_brace(self, rest: str) -> None:
         """Put back the braces round a filled position of the active node."""

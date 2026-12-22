@@ -9,12 +9,16 @@ For an issued result the view holds:
 * the prediction p, which is the result itself;
 * the theory side: the entry applications and recalls, each "according to"
   the dictionary, with whether the definition was the only one, forced by the
-  form of the demand, or chosen by a person;
-* the members: the failure of each thing a person contributed. A supplied
-  input may be wrong, a substitution may not preserve meaning, a headword
-  left as plain text may have needed its entry, and a definition a person
-  chose may be the wrong one;
+  form of the demand, or chosen among several that fit;
+* the members: the failure of each thing that was answered rather than given
+  by the dictionary. A supplied input may be wrong, a substitution may not
+  preserve meaning, a headword left as plain text may have needed its entry,
+  and a definition chosen among several may be the wrong one;
 * the question, listed apart.
+
+Each part says who answered it, when the record does. What a member claims is
+the same whoever answered: a calculator's sum is a member just as a person's
+is. Who answered says whom, or what, one would have to check.
 
 Every step the result *used* is here. Whether each was *needed* is not
 decided: this is an upper bound on the set, not the set.
@@ -28,6 +32,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import json
 
+from demand import Responder
 from prediction_set import IssuedResult, Prediction, PredictionSet
 
 
@@ -38,10 +43,10 @@ MEMBER_KINDS = {
 }
 
 MEMBER_KIND_DESCRIPTIONS = {
-    "commitment": "something a person supplied from outside the dictionary may be wrong",
+    "commitment": "something supplied from outside the dictionary may be wrong",
     "substitution": "a wording put in place of another may not mean the same",
     "reading": "a headword read as plain text may have needed its entry",
-    "definition_choice": "a definition a person chose among several that fit may be the wrong one",
+    "definition_choice": "a definition chosen among several that fit may be the wrong one",
 }
 
 
@@ -55,6 +60,7 @@ class TheoryStep:
     demand: str
     choice: str  # 'only' | 'forced' | 'judged'
     statement: str
+    by: Responder | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +71,7 @@ class Member:
     kind: str
     statement: str
     of: str  # the recorded step this member is the failure of
+    by: Responder | None = None  # who answered that step; None: not recorded
 
 
 @dataclass(frozen=True)
@@ -87,7 +94,9 @@ class HypothesisSet:
         "The measurement side of a trial is not recorded, so its members are absent.",
         "Supplied inputs are one kind; a value, a recognition and a completeness claim are not told apart.",
         "No member has been tested and no verdict is given.",
+        "Who answered a step is as reported, not checked; null means it was not recorded.",
     )
+    issued_by: Responder | None = None
 
     def counts(self) -> dict[str, int]:
         out = {"theory": len(self.theory)}
@@ -95,9 +104,18 @@ class HypothesisSet:
             out[member.kind] = out.get(member.kind, 0) + 1
         return out
 
+    def answered_by(self) -> dict[str, int]:
+        """How many members each responder answered for, in order of appearance."""
+        out: dict[str, int] = {}
+        for member in self.members:
+            label = _by_label(member.by)
+            out[label] = out.get(label, 0) + 1
+        return out
+
     def to_dict(self) -> dict:
         data = asdict(self)
         data["counts"] = self.counts()
+        data["answered_by"] = self.answered_by()
         return json.loads(json.dumps(data, ensure_ascii=False))
 
     def to_json(self) -> str:
@@ -118,22 +136,37 @@ class HypothesisSet:
         for step in self.theory:
             tally[step.choice] = tally.get(step.choice, 0) + 1
         labels = {"only": "the only definition", "forced": "forced by the form of the demand",
-                  "judged": "chosen by a person"}
+                  "judged": "chosen among several that fit"}
         for choice in ("only", "forced", "judged"):
             if tally.get(choice):
                 lines.append(f"    {tally[choice]:>3}  {labels[choice]}")
+        recorded = any(member.by is not None for member in self.members)
         for kind in MEMBER_KIND_DESCRIPTIONS:
             group = [member for member in self.members if member.kind == kind]
             if not group:
                 continue
             lines += ["", f"Members: {kind} ({len(group)}): {MEMBER_KIND_DESCRIPTIONS[kind]}"]
-            lines += [f"    not-{member.of:<4} {member.statement}" for member in group]
+            lines += [
+                f"    not-{member.of:<4} {member.statement}"
+                + (f"  [{_by_label(member.by)}]" if recorded else "")
+                for member in group
+            ]
         lines += ["", "Question, listed apart: " + "; ".join(self.question)]
+        if recorded:
+            lines.append("Members by who answered: " + ", ".join(
+                f"{label} {count}" for label, count in self.answered_by().items()
+            ))
+        elif self.members:
+            lines.append("Who answered was not recorded for any member.")
         if self.steps_in_history:
             lines.append(f"{self.steps_in_history} recorded steps are history for this result and are not in its set.")
         if not self.record_complete:
             lines.append("The record has gaps, so steps the result used may be missing here.")
         return "\n".join(lines)
+
+
+def _by_label(by: Responder | None) -> str:
+    return "not recorded" if by is None else by.label()
 
 
 def _choice(claim: Prediction) -> str:
@@ -184,24 +217,26 @@ def build_hypothesis_set(prediction_set: PredictionSet, issued_id: str | None = 
             dictionary = dictionary or use.dictionary
             entries[use.index] = use.headword
             choice = _choice(claim)
-            theory.append(TheoryStep(claim.id, use.index, use.headword, use.call, choice, claim.statement))
+            theory.append(TheoryStep(
+                claim.id, use.index, use.headword, use.call, choice, claim.statement, claim.by,
+            ))
             if choice == "judged":
                 others = ", ".join(f"E{index}" for index in use.candidates if index != use.index)
                 members.append(Member(
                     f"not-{claim.id}", "definition_choice",
                     f"Entry E{use.index} is not the definition to use for the demand {use.call!r}; "
-                    f"one of {others} is.", claim.id,
+                    f"one of {others} is.", claim.id, claim.by,
                 ))
         elif claim.kind == "normalization":
             question.append(claim.statement)
         else:
             members.append(Member(
-                f"not-{claim.id}", MEMBER_KINDS[claim.kind], _member_statement(claim), claim.id,
+                f"not-{claim.id}", MEMBER_KINDS[claim.kind], _member_statement(claim), claim.id, claim.by,
             ))
     return HypothesisSet(
         issued_id=issued.id, demand=issued.demand, result=issued.result, dictionary=dictionary,
         prediction=issued.statement, theory=tuple(theory), members=tuple(members),
         question=tuple(question), entries_used=tuple(sorted(entries.items())),
         steps_used=len(used), steps_in_history=len(prediction_set.predictions) - len(used),
-        record_complete=issued.dependency_selection_complete,
+        record_complete=issued.dependency_selection_complete, issued_by=issued.by,
     )

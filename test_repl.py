@@ -74,6 +74,10 @@ EXPECTED_HELP = [
         "show a dictionary entry (or fill a hole in trace)",
     ),
     help_line(
+        "set by <kind> [name]",
+        "say who is answering: person|ai|tool, or off",
+    ),
+    help_line(
         "set cleanup <policy>",
         "cleanup offers: on_settled_only|on_every_resolution|off",
     ),

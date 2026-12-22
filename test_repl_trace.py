@@ -129,6 +129,10 @@ EXPECTED_HELP = [
         "show a dictionary entry (or fill a hole in trace)",
     ),
     help_line(
+        "set by <kind> [name]",
+        "say who is answering: person|ai|tool, or off",
+    ),
+    help_line(
         "set cleanup <policy>",
         "cleanup offers: on_settled_only|on_every_resolution|off",
     ),
@@ -1283,7 +1287,7 @@ class TestCleanupOffers:
 
     def test_set_unknown_name_prints_usage(self, trace_sim):
         assert drive(trace_sim, ["set foo bar"])[-1] == (
-            "usage: set <reduce|replace|cleanup> <policy>"
+            "usage: set <by|reduce|replace|cleanup> <policy>"
         )
 
 

@@ -18,8 +18,9 @@ pair out with a recorded edit.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Iterator, Optional, Union
 
 from application import HeadwordApplicationError, HeadwordCall
 from definiens import Definiens
@@ -91,6 +92,36 @@ class TraceChange:
     entry: Optional[EntryUse] = None
 
 
+RESPONDER_KINDS = ("person", "ai", "tool")
+
+
+@dataclass(frozen=True)
+class Responder:
+    """Who answered a step: a person, an AI, or a tool such as a calculator.
+
+    This is what the caller reported. The engine does not check it, and
+    nothing in the engine behaves differently because of it. A tool must be
+    named, since "a tool" does not say what would have to be checked.
+    """
+
+    kind: str
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.kind not in RESPONDER_KINDS:
+            raise ValueError(
+                f"unknown responder kind {self.kind!r}; use one of {', '.join(RESPONDER_KINDS)}"
+            )
+        if not isinstance(self.name, str):
+            raise ValueError("a responder's name must be text")
+        if self.kind == "tool" and not self.name.strip():
+            raise ValueError("a tool needs a name, such as 'calculator'")
+
+    def label(self) -> str:
+        kind = "AI" if self.kind == "ai" else self.kind
+        return f"{kind} {self.name!r}" if self.name else kind
+
+
 @dataclass(frozen=True)
 class TraceEvent:
     """One recorded trace/evaluator event.
@@ -100,11 +131,15 @@ class TraceEvent:
     supplying an input, a reduction, a wording clean-up, a reopening and
     issuing a result.
     Navigation events carry none.
+
+    ``by`` is who answered the step. None means it was not recorded; it is
+    never read as "a person".
     """
 
     kind: str
     detail: str
     change: Optional[TraceChange] = None
+    by: Optional[Responder] = None
 
 
 @dataclass(frozen=True)
@@ -632,21 +667,29 @@ class Demand:
 
 @dataclass
 class Trace:
-    """A tree of demands plus the current navigation focus."""
+    """A tree of demands plus the current navigation focus.
+
+    ``responder`` is who is answering now. Every step recorded while it is
+    set carries it; ``answered_by`` sets it for a block of steps.
+    """
 
     root: Demand
     active: Demand
     events: list[TraceEvent] = field(default_factory=list)
+    responder: Optional[Responder] = None
 
     @classmethod
-    def start(cls, sim, text: str) -> "Trace":
-        """Bootstrap a trace by analysing user text through a Simulator."""
+    def start(cls, sim, text: str, by: Optional[Responder] = None) -> "Trace":
+        """Bootstrap a trace by analysing user text through a Simulator.
+
+        ``by`` is who asks. It stays the trace's responder until changed.
+        """
 
         root = Demand(
             sim.analyse(text),
             provenance=RootProvenance(text),
         )
-        trace = cls(root=root, active=root)
+        trace = cls(root=root, active=root, responder=by)
         root._prose_support = _ClaimSupport((len(trace.events),))
         asked = trace.snapshot(root)
         trace.record_event(
@@ -658,11 +701,24 @@ class Trace:
     def record_event(
         self, kind: str, detail: str, change: Optional[TraceChange] = None,
     ) -> TraceEvent:
-        """Append one trace event."""
+        """Append one trace event, marked with who is answering now."""
 
-        event = TraceEvent(kind=kind, detail=detail, change=change)
+        event = TraceEvent(kind=kind, detail=detail, change=change, by=self.responder)
         self.events.append(event)
         return event
+
+    @contextmanager
+    def answered_by(self, responder: Optional[Responder]) -> Iterator["Trace"]:
+        """Mark the steps recorded in this block as answered by ``responder``.
+
+        The earlier responder comes back afterwards, also after a refusal.
+        None marks the steps as not recorded.
+        """
+        earlier, self.responder = self.responder, responder
+        try:
+            yield self
+        finally:
+            self.responder = earlier
 
     def address_of(self, node: Demand) -> tuple[int, ...]:
         """Locate a member by original hole positions, using identity."""
